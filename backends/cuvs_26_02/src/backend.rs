@@ -2,55 +2,57 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::cuda::{
-    CudaEvent, CuvsIvfPqIndex, DeviceTensor, HostTensorView, PinnedHostBuffer, check_cuvs,
-    copy_tensor_to_host_f32_2d, copy_tensor_to_host_f32_3d, create_index_params,
-    destroy_index_params, ivf_centroids_from_host, make_tensor_view, matrix_from_vectors,
+    CudaEvent, CudaStream, CuvsIvfPqIndex, DeviceGuard, DeviceTensor, HostTensorView,
+    PinnedHostBuffer, RegisteredHostBuffer, check_cuvs, copy_tensor_to_host_f32_2d,
+    copy_tensor_to_host_f32_3d, create_index_params, current_device, destroy_index_params,
+    enable_rmm_pool_from_env, ivf_centroids_from_host, make_tensor_view, matrix_from_vectors,
     pq_codebook_from_host,
 };
 use arrow::compute::filter;
 use arrow_array::cast::AsArray;
+use arrow_array::types::Float32Type;
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, ListArray, RecordBatch, UInt8Array, UInt32Array,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt8Array, UInt32Array,
 };
-use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use cuvs::Resources;
-use futures::{FutureExt, SinkExt, TryStreamExt, channel::mpsc, future::LocalBoxFuture};
+use futures::{FutureExt, StreamExt, TryStreamExt, future::LocalBoxFuture, stream};
 use lance::dataset::Dataset;
-use lance::index::vector::utils::infer_vector_dim;
+use lance::index::vector::PartitionArtifactBuilder;
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::{Error, ROW_ID, Result};
-use lance_file::version::LanceFileVersion;
-use lance_file::writer::{FileWriter, FileWriterOptions};
-use lance_index::vector::ivf::shuffler::IvfShuffler;
 use lance_index::vector::utils::is_finite;
 use lance_index::vector::{PART_ID_COLUMN, PQ_CODE_COLUMN};
-use lance_io::local::to_local_path;
 use lance_linalg::distance::DistanceType;
-use log::warn;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_util::task::AbortOnDropHandle;
 
-const PARTITION_ARTIFACT_METADATA_FILE_NAME: &str = "metadata.lance";
-const PARTITION_ARTIFACT_FILE_VERSION: &str = "2.2";
-const PARTITION_ARTIFACT_UNSORTED_FILE_NAME: &str = "unsorted.lance";
-const PARTITION_ARTIFACT_SHUFFLE_BATCHES_PER_FILE: usize = 16;
-const PIPELINE_SLOTS: usize = 2;
+const TRAINING_SAMPLE_CHUNK_ROWS: usize = 8 * 1024;
+const TRAINING_SAMPLE_READAHEAD: usize = 16;
+const SCAN_BATCH_READAHEAD: usize = 8;
+const SCAN_WINDOW_BYTES: usize = 8 * 1024 * 1024 * 1024;
+// A slot can be staging H2D, transforming, or draining completed D2H.
+const TRANSFORM_SLOTS: usize = 3;
 
 /// A trained cuVS IVF_PQ model that can be reused for artifact builds.
 ///
-/// The training outputs are exposed as Arrow arrays so callers can feed them
-/// directly back into Lance's index finalization APIs.
+/// The Arrow centroids and codebook can be passed to Lance finalization.
 pub struct TrainedIvfPqIndex {
-    pub(crate) resources: Resources,
-    pub(crate) index: CuvsIvfPqIndex,
-    pub(crate) num_partitions: usize,
-    pub(crate) dimension: usize,
+    // Keep the compute stream alive until after the cuVS index and resources.
+    index: CuvsIvfPqIndex,
+    resources: Resources,
+    compute_stream: CudaStream,
+    num_partitions: usize,
+    dimension: usize,
     pub(crate) num_sub_vectors: usize,
-    pub(crate) num_bits: usize,
-    pub(crate) metric_type: DistanceType,
-    pub(crate) ivf_centroids: FixedSizeListArray,
-    pub(crate) pq_codebook: FixedSizeListArray,
+    num_bits: usize,
+    metric_type: DistanceType,
+    ivf_centroids: FixedSizeListArray,
+    pq_codebook: FixedSizeListArray,
 }
 
 impl TrainedIvfPqIndex {
@@ -85,10 +87,7 @@ impl TrainedIvfPqIndex {
     }
 }
 
-/// Parameters for a vector index build request handled by this crate.
-///
-/// The request describes only the backend-owned steps: training and artifact
-/// generation. Lance finalization happens outside this crate.
+/// Parameters for training and artifact generation. Lance owns index finalization.
 #[derive(Clone)]
 pub struct VectorIndexBuildParams {
     pub column: String,
@@ -98,7 +97,7 @@ pub struct VectorIndexBuildParams {
     pub filter_nan: bool,
 }
 
-/// Supported vector index kinds for the current backend surface.
+/// Supported vector index kinds.
 #[derive(Clone)]
 pub enum VectorIndexKind {
     /// Build an IVF_PQ artifact with cuVS.
@@ -118,8 +117,7 @@ pub struct IvfPqBuildParams {
 
 /// Backend output that callers can pass to Lance finalization.
 pub enum VectorIndexBuildOutput {
-    /// A partition-local artifact plus the Arrow-native training outputs used
-    /// to build it.
+    /// A partition-local artifact and the Arrow model used to build it.
     PartitionArtifact(PartitionArtifactBuildOutput),
 }
 
@@ -181,527 +179,176 @@ impl VectorBuildBackend for CuvsVectorBuildBackend {
         params: VectorIndexBuildParams,
     ) -> LocalBoxFuture<'a, Result<VectorIndexBuildOutput>> {
         async move {
-            match params.kind {
-                VectorIndexKind::IvfPq(build_params) => {
-                    let trained = train_ivf_pq(
-                        dataset,
-                        &params.column,
-                        build_params.num_partitions,
-                        build_params.metric_type,
-                        build_params.num_sub_vectors,
-                        build_params.sample_rate,
-                        build_params.max_iters,
-                        build_params.num_bits,
-                        params.filter_nan,
-                    )
-                    .await?;
-                    let files = assign_ivf_pq_to_artifact(
-                        dataset,
-                        &params.column,
-                        &trained,
-                        &params.artifact_uri,
-                        params.batch_size,
-                        params.filter_nan,
-                        None,
-                    )
-                    .await?;
-                    Ok(VectorIndexBuildOutput::PartitionArtifact(
-                        PartitionArtifactBuildOutput {
-                            artifact_uri: params.artifact_uri,
-                            files,
-                            ivf_centroids: trained.ivf_centroids.clone(),
-                            pq_codebook: trained.pq_codebook.clone(),
-                        },
-                    ))
-                }
-            }
+            let VectorIndexKind::IvfPq(build_params) = params.kind;
+            let trained = train_ivf_pq(
+                dataset,
+                &params.column,
+                build_params.num_partitions,
+                build_params.metric_type,
+                build_params.num_sub_vectors,
+                build_params.sample_rate,
+                build_params.max_iters,
+                build_params.num_bits,
+                params.filter_nan,
+            )
+            .await?;
+            let files = assign_ivf_pq_to_artifact(
+                dataset,
+                &params.column,
+                &trained,
+                &params.artifact_uri,
+                params.batch_size,
+                params.filter_nan,
+                None,
+            )
+            .await?;
+            Ok(VectorIndexBuildOutput::PartitionArtifact(
+                PartitionArtifactBuildOutput {
+                    artifact_uri: params.artifact_uri,
+                    files,
+                    ivf_centroids: trained.ivf_centroids.clone(),
+                    pq_codebook: trained.pq_codebook.clone(),
+                },
+            ))
         }
         .boxed_local()
     }
 }
 
-fn infer_dimension(dataset: &Dataset, column: &str) -> Result<usize> {
+fn vector_dimension(dataset: &Dataset, column: &str) -> Result<usize> {
     let field = dataset.schema().field(column).ok_or_else(|| {
         Error::invalid_input(format!(
             "column '{column}' does not exist in dataset schema"
         ))
     })?;
-    infer_vector_dim(&field.data_type())
-}
-
-fn get_column_from_batch(batch: &RecordBatch, column: &str) -> Result<ArrayRef> {
-    if let Some(col) = batch.column_by_name(column) {
-        return Ok(col.clone());
-    }
-
-    let parts = lance_core::datatypes::parse_field_path(column)
-        .map_err(|error| Error::index(format!("failed to parse field path '{column}': {error}")))?;
-    if parts.is_empty() {
-        return Err(Error::index(format!("invalid empty field path: {column}")));
-    }
-
-    let mut current_array = batch
-        .column_by_name(&parts[0])
-        .ok_or_else(|| {
-            Error::index(format!(
-                "column '{column}' does not exist in batch (missing root field '{}')",
-                parts[0]
-            ))
-        })?
-        .clone();
-
-    for part in &parts[1..] {
-        let struct_array = current_array
-            .as_any()
-            .downcast_ref::<arrow_array::StructArray>()
-            .ok_or_else(|| {
-                Error::index(format!(
-                    "cannot access nested field '{part}' in column '{column}': parent is not a struct"
-                ))
-            })?;
-        current_array = struct_array
-            .column_by_name(part)
-            .ok_or_else(|| {
-                Error::index(format!(
-                    "nested field '{part}' does not exist in column '{column}'"
-                ))
-            })?
-            .clone();
-    }
-
-    Ok(current_array)
-}
-
-fn vector_column_to_fsl(batch: &RecordBatch, column: &str) -> Result<FixedSizeListArray> {
-    let array = get_column_from_batch(batch, column)?;
-    match array.data_type() {
-        DataType::FixedSizeList(_, _) => Ok(array.as_fixed_size_list().clone()),
-        DataType::List(_) => {
-            let list_array = array.as_list::<i32>();
-            Ok(list_array.values().as_fixed_size_list().clone())
+    match field.data_type() {
+        DataType::FixedSizeList(values, dim) if dim > 0 && values.data_type().is_floating() => {
+            Ok(dim as usize)
         }
-        _ => Err(Error::index(format!(
-            "column '{column}' is not a vector column"
+        other => Err(Error::not_supported(format!(
+            "cuVS IVF_PQ requires a fixed-size list of floating-point values, got {other}"
         ))),
     }
 }
 
-fn build_metadata_batch(
-    ivf_centroids: &FixedSizeListArray,
-    pq_codebook: &FixedSizeListArray,
-) -> Result<RecordBatch> {
-    let ivf_offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0i32, ivf_centroids.len() as i32]));
-    let pq_offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0i32, pq_codebook.len() as i32]));
-    let ivf_list = ListArray::new(
-        Arc::new(Field::new(
-            "_ivf_centroids_item",
-            ivf_centroids.data_type().clone(),
-            false,
-        )),
-        ivf_offsets,
-        Arc::new(ivf_centroids.clone()),
-        None,
-    );
-    let pq_list = ListArray::new(
-        Arc::new(Field::new(
-            "_pq_codebook_item",
-            pq_codebook.data_type().clone(),
-            false,
-        )),
-        pq_offsets,
-        Arc::new(pq_codebook.clone()),
-        None,
-    );
-    let schema = Arc::new(ArrowSchema::new(vec![
-        Field::new("_ivf_centroids", ivf_list.data_type().clone(), false),
-        Field::new("_pq_codebook", pq_list.data_type().clone(), false),
-    ]));
-    Ok(RecordBatch::try_new(
-        schema,
-        vec![Arc::new(ivf_list), Arc::new(pq_list)],
-    )?)
-}
-
-fn metadata_writer_options() -> Result<FileWriterOptions> {
-    Ok(FileWriterOptions {
-        format_version: Some(
-            PARTITION_ARTIFACT_FILE_VERSION
-                .parse::<LanceFileVersion>()
-                .map_err(|error| {
-                    Error::invalid_input(format!(
-                        "invalid partition artifact file version '{}': {}",
-                        PARTITION_ARTIFACT_FILE_VERSION, error
-                    ))
-                })?,
-        ),
-        ..Default::default()
-    })
-}
-
-async fn write_partition_artifact_metadata(
-    artifact_uri: &str,
-    trained: &TrainedIvfPqIndex,
-    storage_options: Option<&HashMap<String, String>>,
-) -> Result<()> {
-    let registry = Arc::new(lance_io::object_store::ObjectStoreRegistry::default());
-    let params = if let Some(storage_options) = storage_options {
-        lance_io::object_store::ObjectStoreParams {
-            storage_options_accessor: Some(Arc::new(
-                lance_io::object_store::StorageOptionsAccessor::with_static_options(
-                    storage_options.clone(),
-                ),
-            )),
-            ..Default::default()
-        }
+fn vector_column(batch: &RecordBatch, column: &str) -> Result<FixedSizeListArray> {
+    let array = if let Some(array) = batch.column_by_name(column) {
+        array
     } else {
-        lance_io::object_store::ObjectStoreParams::default()
-    };
-    let (object_store, root_dir) =
-        lance::io::ObjectStore::from_uri_and_params(registry, artifact_uri, &params)
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
-    let path = root_dir.child(PARTITION_ARTIFACT_METADATA_FILE_NAME);
-    let batch = build_metadata_batch(&trained.ivf_centroids, &trained.pq_codebook)?;
-    let mut writer = FileWriter::try_new(
-        object_store.create(&path).await?,
-        lance_core::datatypes::Schema::try_from(batch.schema().as_ref())?,
-        metadata_writer_options()?,
-    )?;
-    writer.add_schema_metadata(
-        "lance:index_build:artifact_version".to_string(),
-        "1".to_string(),
-    );
-    writer.add_schema_metadata(
-        "lance:index_build:distance_type".to_string(),
-        trained.metric_type.to_string(),
-    );
-    writer.add_schema_metadata(
-        "lance:index_build:num_partitions".to_string(),
-        trained.num_partitions.to_string(),
-    );
-    writer.add_schema_metadata(
-        "lance:index_build:num_sub_vectors".to_string(),
-        trained.num_sub_vectors.to_string(),
-    );
-    writer.add_schema_metadata(
-        "lance:index_build:num_bits".to_string(),
-        trained.num_bits.to_string(),
-    );
-    writer.add_schema_metadata(
-        "lance:index_build:dimension".to_string(),
-        trained.dimension.to_string(),
-    );
-    writer.write_batch(&batch).await?;
-    writer.finish().await?;
-    Ok(())
-}
-
-fn build_partition_batch(
-    row_ids: Arc<dyn Array>,
-    partitions: &[u32],
-    pq_codes: &[u8],
-    code_width: usize,
-) -> Result<RecordBatch> {
-    if pq_codes.len() != partitions.len() * code_width {
-        return Err(Error::io(format!(
-            "partition artifact batch expects {} PQ codes for {} rows and code width {}, got {}",
-            partitions.len() * code_width,
-            partitions.len(),
-            code_width,
-            pq_codes.len()
-        )));
-    }
-    let schema = Arc::new(ArrowSchema::new(vec![
-        Field::new(ROW_ID, DataType::UInt64, false),
-        Field::new(PART_ID_COLUMN, DataType::UInt32, false),
-        Field::new(
-            PQ_CODE_COLUMN,
-            DataType::FixedSizeList(
-                Arc::new(Field::new("item", DataType::UInt8, true)),
-                code_width as i32,
-            ),
-            true,
-        ),
-    ]));
-    let pq_codes = FixedSizeListArray::try_new_from_values(
-        UInt8Array::from_iter_values(pq_codes.iter().copied()),
-        code_width as i32,
-    )?;
-    Ok(RecordBatch::try_new(
-        schema,
-        vec![
-            row_ids,
-            Arc::new(UInt32Array::from_iter_values(partitions.iter().copied())),
-            Arc::new(pq_codes),
-        ],
-    )?)
-}
-
-struct TransformSlot {
-    input_host: PinnedHostBuffer<f32>,
-    input_device: DeviceTensor<f32>,
-    labels_host: PinnedHostBuffer<u32>,
-    labels_device: DeviceTensor<u32>,
-    codes_host: PinnedHostBuffer<u8>,
-    codes_device: DeviceTensor<u8>,
-    h2d_start: CudaEvent,
-    h2d_done: CudaEvent,
-    transform_done: CudaEvent,
-    output_ready: CudaEvent,
-    row_ids: Option<Arc<dyn Array>>,
-    rows: usize,
-}
-
-impl TransformSlot {
-    fn try_new(
-        resources: &Resources,
-        max_rows: usize,
-        dimension: usize,
-        code_width: usize,
-    ) -> Result<Self> {
-        Ok(Self {
-            input_host: PinnedHostBuffer::try_new(max_rows * dimension)?,
-            input_device: DeviceTensor::try_new(resources, &[max_rows, dimension])?,
-            labels_host: PinnedHostBuffer::try_new(max_rows)?,
-            labels_device: DeviceTensor::try_new(resources, &[max_rows])?,
-            codes_host: PinnedHostBuffer::try_new(max_rows * code_width)?,
-            codes_device: DeviceTensor::try_new(resources, &[max_rows, code_width])?,
-            h2d_start: CudaEvent::try_new()?,
-            h2d_done: CudaEvent::try_new()?,
-            transform_done: CudaEvent::try_new()?,
-            output_ready: CudaEvent::try_new()?,
-            row_ids: None,
-            rows: 0,
-        })
-    }
-
-    fn has_pending_output(&self) -> bool {
-        self.row_ids.is_some()
-    }
-
-    fn launch(
-        &mut self,
-        trained: &TrainedIvfPqIndex,
-        stream: cuvs_sys::cudaStream_t,
-        row_ids: Arc<dyn Array>,
-        matrix: &[f32],
-        rows: usize,
-        dimension: usize,
-    ) -> Result<()> {
-        let code_width = trained.pq_code_width();
-        self.input_host.copy_from_slice(matrix)?;
-        self.input_device.set_shape(&[rows, dimension])?;
-        self.labels_device.set_shape(&[rows])?;
-        self.codes_device.set_shape(&[rows, code_width])?;
-        self.rows = rows;
-        self.row_ids = Some(row_ids);
-
-        self.h2d_start.record(stream)?;
-        self.input_device.copy_from_host_async(
-            &trained.resources,
-            self.input_host.prefix(rows * dimension)?,
-        )?;
-        self.h2d_done.record(stream)?;
-        check_cuvs(
-            unsafe {
-                cuvs_sys::cuvsIvfPqTransform(
-                    trained.resources.0,
-                    trained.index.raw,
-                    self.input_device.as_mut_ptr(),
-                    self.labels_device.as_mut_ptr(),
-                    self.codes_device.as_mut_ptr(),
-                )
-            },
-            "transform vectors with IVF_PQ",
-        )?;
-        self.transform_done.record(stream)?;
-        self.labels_device
-            .copy_to_host_async(&trained.resources, self.labels_host.prefix_mut(rows)?)?;
-        self.codes_device.copy_to_host_async(
-            &trained.resources,
-            self.codes_host.prefix_mut(rows * code_width)?,
-        )?;
-        self.output_ready.record(stream)?;
-        Ok(())
-    }
-
-    fn drain_to_batch(&mut self, code_width: usize) -> Result<Option<RecordBatch>> {
-        if !self.has_pending_output() {
-            return Ok(None);
+        let parts = lance_core::datatypes::parse_field_path(column)?;
+        let mut fields = parts.iter();
+        let mut array = fields.next().and_then(|name| batch.column_by_name(name));
+        for name in fields {
+            array = array
+                .and_then(|array| array.as_struct_opt())
+                .and_then(|array| array.column_by_name(name));
         }
-
-        self.output_ready.synchronize()?;
-        let row_ids = self
-            .row_ids
-            .take()
-            .ok_or_else(|| Error::io("transform slot is missing row ids"))?;
-        let batch = build_partition_batch(
-            row_ids,
-            self.labels_host.prefix(self.rows)?,
-            self.codes_host.prefix(self.rows * code_width)?,
-            code_width,
-        )?;
-        self.rows = 0;
-        Ok(Some(batch))
-    }
+        array.ok_or_else(|| {
+            Error::invalid_input(format!("missing column '{column}' in vector batch"))
+        })?
+    };
+    // A projection can return a nested struct. The arrays above borrow its children.
+    let vectors = array.as_fixed_size_list_opt().ok_or_else(|| {
+        Error::invalid_input(format!(
+            "expected fixed-size-list vectors in column '{column}'"
+        ))
+    })?;
+    Ok(vectors.clone())
 }
 
-async fn for_each_transformed_batch<F, Fut>(
+fn training_sample_ranges(num_rows: usize, sample_rows: usize) -> Vec<Range<u64>> {
+    let sample_rows = num_rows.min(sample_rows);
+    let num_chunks = sample_rows.div_ceil(TRAINING_SAMPLE_CHUNK_ROWS);
+    let unsampled_rows = num_rows - sample_rows;
+    (0..num_chunks)
+        .map(|chunk| {
+            let first_sample = chunk * TRAINING_SAMPLE_CHUNK_ROWS;
+            let len = TRAINING_SAMPLE_CHUNK_ROWS.min(sample_rows - first_sample);
+            let skipped = if num_chunks == 1 {
+                unsampled_rows / 2
+            } else {
+                ((chunk as u128 * unsampled_rows as u128) / (num_chunks - 1) as u128) as usize
+            };
+            let start = first_sample + skipped;
+            start as u64..(start + len) as u64
+        })
+        .collect()
+}
+
+fn allocate_sample(values: usize) -> Vec<f32> {
+    const MIN_PARALLEL_CHUNK: usize = 2 * 1024 * 1024;
+    let mut sample = vec![0.0; values];
+    let chunk_size = MIN_PARALLEL_CHUNK.max(values.div_ceil(available_workers(8)));
+    if values > chunk_size {
+        // First-touch the pages on a bounded number of threads while Lance reads.
+        std::thread::scope(|scope| {
+            for chunk in sample.chunks_mut(chunk_size) {
+                scope.spawn(move || chunk.fill(0.0));
+            }
+        });
+    }
+    sample
+}
+
+fn available_workers(max: usize) -> usize {
+    std::thread::available_parallelism().map_or(1, |parallelism| parallelism.get().min(max))
+}
+
+async fn sample_training_matrix(
     dataset: &Dataset,
     column: &str,
-    trained: &TrainedIvfPqIndex,
-    batch_size: usize,
+    dimension: usize,
+    sample_rows: usize,
     filter_nan: bool,
-    mut on_batch: F,
-) -> Result<()>
-where
-    F: FnMut(RecordBatch) -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
-{
-    let code_width = trained.pq_code_width();
-    let mut scanner = dataset.scan();
-    scanner.project(&[column])?;
-    if dataset
-        .schema()
-        .field(column)
-        .is_some_and(|field| field.nullable && filter_nan)
-    {
-        scanner.filter(&format!("{column} is not null"))?;
+) -> Result<Vec<f32>> {
+    let num_rows = dataset.count_rows(None).await?;
+    if num_rows == 0 {
+        return Err(Error::invalid_input(
+            "cuVS training requires at least one vector",
+        ));
     }
-    scanner.with_row_id();
-    scanner.batch_size(batch_size);
-    let mut stream = scanner.try_into_stream().await?;
-    let cuda_stream = trained
-        .resources
-        .get_cuda_stream()
-        .map_err(|error| Error::io(error.to_string()))?;
-    let mut slots = (0..PIPELINE_SLOTS)
-        .map(|_| {
-            TransformSlot::try_new(
-                &trained.resources,
-                batch_size,
-                trained.dimension,
-                code_width,
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut next_slot = 0usize;
-
-    loop {
-        let Some(batch) = stream.try_next().await? else {
-            break;
-        };
-        let slot = &mut slots[next_slot];
-        if let Some(transformed) = slot.drain_to_batch(code_width)? {
-            on_batch(transformed).await?;
-        }
-
-        let vectors = vector_column_to_fsl(&batch, column)?;
-        let row_ids = batch
-            .column_by_name(ROW_ID)
-            .ok_or_else(|| Error::invalid_input(format!("transform batch is missing {ROW_ID}")))?;
-        let finite_mask = is_finite(&vectors);
-        let valid_rows = finite_mask.true_count();
-        if valid_rows == 0 {
-            continue;
-        }
-        if valid_rows != vectors.len() {
-            warn!(
-                "{} vectors are ignored during partition assignment because they are null or non-finite",
-                vectors.len() - valid_rows
-            );
-        }
-
-        let filtered_row_ids = if valid_rows == row_ids.len() {
-            row_ids.clone()
+    let sample_rows = num_rows.min(sample_rows);
+    let capacity = sample_rows
+        .checked_mul(dimension)
+        .ok_or_else(|| Error::invalid_input("cuVS training sample size exceeds usize"))?;
+    let ranges = training_sample_ranges(num_rows, sample_rows);
+    let projection = Arc::new(dataset.schema().project(&[column])?);
+    let mut batches = dataset.take_scan(
+        Box::pin(stream::iter(ranges.into_iter().map(Ok))),
+        projection,
+        TRAINING_SAMPLE_READAHEAD,
+    );
+    let prefault = tokio::task::spawn_blocking(move || allocate_sample(capacity));
+    // Start the read while the buffer is being prefaulted. Keep only the scan's
+    // bounded read-ahead and copy each decoded batch directly into the sample.
+    let mut batch = batches.try_next().await?;
+    let mut sample = prefault
+        .await
+        .map_err(|error| Error::io(format!("cuVS training sample allocation failed: {error}")))?;
+    let mut filled = 0;
+    while let Some(current) = batch {
+        let vectors = vector_column(&current, column)?;
+        let vectors = if filter_nan {
+            filter(&vectors, &is_finite(&vectors))?
+                .as_fixed_size_list()
+                .clone()
         } else {
-            filter(row_ids.as_ref(), &finite_mask)?
-        };
-        let filtered_vectors = if valid_rows == vectors.len() {
             vectors
-        } else {
-            let vector_column = batch.column_by_name(column).ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "transform batch is missing vector column '{column}'"
-                ))
-            })?;
-            let field = batch
-                .schema()
-                .field_with_name(column)
-                .map_err(|_| {
-                    Error::invalid_input(format!(
-                        "transform batch schema is missing field '{column}'"
-                    ))
-                })?
-                .clone();
-            let filtered_vectors = filter(vector_column.as_ref(), &finite_mask)?;
-            vector_column_to_fsl(
-                &RecordBatch::try_new(
-                    Arc::new(ArrowSchema::new(vec![field])),
-                    vec![filtered_vectors],
-                )?,
-                column,
-            )?
         };
-
-        let matrix = matrix_from_vectors(&filtered_vectors)?;
-        let matrix_view = matrix.view()?;
-        let input_slice = matrix_view
-            .as_slice_memory_order()
-            .ok_or_else(|| Error::io("transform matrix is not contiguous"))?;
-
-        slot.launch(
-            trained,
-            cuda_stream,
-            filtered_row_ids,
-            input_slice,
-            matrix.rows(),
-            matrix_view.ncols(),
-        )?;
-        next_slot = (next_slot + 1) % PIPELINE_SLOTS;
+        let values = matrix_from_vectors(&vectors)?;
+        let end = filled + values.len();
+        let dest = sample
+            .get_mut(filled..end)
+            .ok_or_else(|| Error::io("Lance returned more cuVS sample rows than requested"))?;
+        dest.copy_from_slice(&values);
+        filled = end;
+        batch = batches.try_next().await?;
     }
-
-    for slot in &mut slots {
-        if let Some(transformed) = slot.drain_to_batch(code_width)? {
-            on_batch(transformed).await?;
-        }
-    }
-    Ok(())
+    sample.truncate(filled);
+    Ok(sample)
 }
 
 /// Train an IVF_PQ model with cuVS and return Arrow-native training outputs.
-///
-/// This function performs only the backend-owned training step. The returned
-/// value can be reused across multiple artifact builds.
-///
-/// # Errors
-///
-/// Returns an error when the input column is missing, empty, incompatible with
-/// cuVS, or when CUDA/cuVS reports a build failure.
-///
-/// # Example
-///
-/// ```no_run
-/// # use lance::dataset::Dataset;
-/// # use lance_cuvs::train_ivf_pq;
-/// # use lance_linalg::distance::DistanceType;
-/// # async fn demo(dataset: &Dataset) -> lance_core::Result<()> {
-/// let training = train_ivf_pq(
-///     dataset,
-///     "vector",
-///     256,
-///     DistanceType::L2,
-///     16,
-///     256,
-///     50,
-///     8,
-///     true,
-/// )
-/// .await?;
-/// assert_eq!(training.num_partitions(), 256);
-/// # Ok(())
-/// # }
-/// ```
 #[allow(clippy::too_many_arguments)]
 pub async fn train_ivf_pq(
     dataset: &Dataset,
@@ -719,44 +366,41 @@ pub async fn train_ivf_pq(
             "cuVS IVF_PQ currently supports only num_bits=8",
         ));
     }
-
-    let dimension = infer_dimension(dataset, column)?;
-    if dimension % num_sub_vectors != 0 {
+    let dimension = vector_dimension(dataset, column)?;
+    if num_sub_vectors == 0 || !dimension.is_multiple_of(num_sub_vectors) {
         return Err(Error::invalid_input(format!(
-            "cuVS IVF_PQ requires vector dimension {} to be divisible by num_sub_vectors {}",
-            dimension, num_sub_vectors
+            "cuVS IVF_PQ requires a positive num_sub_vectors that divides vector dimension {dimension}, got {num_sub_vectors}"
         )));
     }
-
-    let num_rows = dataset.count_rows(None).await?;
-    if num_rows == 0 {
-        return Err(Error::invalid_input(
-            "cuVS training requires at least one training vector",
-        ));
+    for (name, value) in [
+        ("num_partitions", num_partitions),
+        ("sample_rate", sample_rate),
+        ("max_iters", max_iters),
+    ] {
+        if value == 0 || u32::try_from(value).is_err() {
+            return Err(Error::invalid_input(format!(
+                "cuVS IVF_PQ requires a positive u32 {name}, got {value}"
+            )));
+        }
     }
-    let train_rows = num_rows
-        .min((num_partitions * sample_rate).max(256 * 256))
-        .max(1);
-    let train_vectors = if filter_nan {
-        let batch = dataset.scan().project(&[column])?.try_into_batch().await?;
-        let vectors = vector_column_to_fsl(&batch, column)?;
-        let mask = is_finite(&vectors);
-        let filtered = filter(&vectors, &mask)?.as_fixed_size_list().clone();
-        filtered.slice(0, train_rows.min(filtered.len()))
-    } else {
-        let projection = dataset.schema().project(&[column])?;
-        let batch = dataset.sample(train_rows, &projection, None).await?;
-        vector_column_to_fsl(&batch, column)?
-    };
-    if train_vectors.is_empty() {
+    let sample_rows = num_partitions.saturating_mul(sample_rate).max(256 * 256);
+    let mut sample =
+        sample_training_matrix(dataset, column, dimension, sample_rows, filter_nan).await?;
+    let rows = sample.len() / dimension;
+    if rows == 0 {
         return Err(Error::invalid_input(
             "cuVS training requires at least one non-null training vector",
         ));
     }
 
-    let matrix = matrix_from_vectors(&train_vectors)?;
+    let device = current_device()?;
+    enable_rmm_pool_from_env(device)?;
+    let compute_stream = CudaStream::try_new(device)?;
     let resources = Resources::new().map_err(|error| Error::io(error.to_string()))?;
-    let index = CuvsIvfPqIndex::try_new()?;
+    resources
+        .set_cuda_stream(compute_stream.raw())
+        .map_err(|error| Error::io(error.to_string()))?;
+    let index = CuvsIvfPqIndex::try_new(device)?;
     let params = create_index_params(
         metric_type,
         num_partitions,
@@ -765,47 +409,36 @@ pub async fn train_ivf_pq(
         max_iters,
         num_bits,
     )?;
-    let matrix_view = matrix.view()?;
-    let mut dataset_tensor = HostTensorView::try_new::<f32>(
-        &[matrix_view.nrows(), matrix_view.ncols()],
-        matrix_view.as_ptr() as *mut std::ffi::c_void,
-    );
-
-    let build_result = check_cuvs(
-        unsafe {
-            cuvs_sys::cuvsIvfPqBuild(resources.0, params, dataset_tensor.as_mut_ptr(), index.raw)
-        },
+    let mut tensor = HostTensorView::try_new::<f32>(&[rows, dimension], sample.as_mut_ptr().cast());
+    let built = check_cuvs(
+        unsafe { cuvs_sys::cuvsIvfPqBuild(resources.0, params, tensor.as_mut_ptr(), index.raw) },
         "build IVF_PQ index",
     );
     destroy_index_params(params);
-    build_result?;
+    compute_stream.synchronize()?;
+    built?;
+    drop(sample);
 
     let mut centers = make_tensor_view();
     check_cuvs(
         unsafe { cuvs_sys::cuvsIvfPqIndexGetCenters(index.raw, centers.as_mut_ptr()) },
         "get IVF centroids",
     )?;
-    let ivf_centroids =
-        ivf_centroids_from_host(copy_tensor_to_host_f32_2d(&resources, centers.tensor())?)?;
+    let (values, shape) = copy_tensor_to_host_f32_2d(&resources, centers.tensor())?;
+    let ivf_centroids = ivf_centroids_from_host(values, shape)?;
 
     let mut pq_centers = make_tensor_view();
     check_cuvs(
         unsafe { cuvs_sys::cuvsIvfPqIndexGetPqCenters(index.raw, pq_centers.as_mut_ptr()) },
         "get PQ codebook",
     )?;
-    let (pq_codebook_values, pq_codebook_shape) =
-        copy_tensor_to_host_f32_3d(&resources, pq_centers.tensor())?;
-    let pq_codebook = pq_codebook_from_host(
-        pq_codebook_values,
-        pq_codebook_shape,
-        num_sub_vectors,
-        dimension,
-        num_bits,
-    )?;
+    let (values, shape) = copy_tensor_to_host_f32_3d(&resources, pq_centers.tensor())?;
+    let pq_codebook = pq_codebook_from_host(values, shape, num_sub_vectors, dimension, num_bits)?;
 
     Ok(TrainedIvfPqIndex {
-        resources,
         index,
+        resources,
+        compute_stream,
         num_partitions,
         dimension,
         num_sub_vectors,
@@ -816,47 +449,361 @@ pub async fn train_ivf_pq(
     })
 }
 
+struct PreparedBatch {
+    // Unregister the source range before releasing its Arrow or owned storage.
+    registration: Option<RegisteredHostBuffer>,
+    vectors: FixedSizeListArray,
+    row_ids: ArrayRef,
+}
+
+impl PreparedBatch {
+    fn try_new(batch: RecordBatch, column: &str, filter_nan: bool) -> Result<Option<Self>> {
+        let vectors = vector_column(&batch, column)?;
+        let row_ids = batch
+            .column_by_name(ROW_ID)
+            .ok_or_else(|| Error::invalid_input(format!("transform batch is missing {ROW_ID}")))?;
+        let (row_ids, vectors) = if filter_nan {
+            let finite = is_finite(&vectors);
+            if finite.true_count() == vectors.len() {
+                (row_ids.clone(), vectors)
+            } else {
+                let vectors = filter(&vectors, &finite)?.as_fixed_size_list().clone();
+                (filter(row_ids.as_ref(), &finite)?, vectors)
+            }
+        } else {
+            (row_ids.clone(), vectors)
+        };
+        if vectors.is_empty() {
+            return Ok(None);
+        }
+        // Prepare and convert on the worker so staging on the CUDA thread just
+        // borrows the contiguous Float32 values.
+        let vectors = match matrix_from_vectors(&vectors)? {
+            Cow::Borrowed(_) => vectors,
+            Cow::Owned(values) => FixedSizeListArray::try_new_from_values(
+                Float32Array::from(values),
+                vectors.value_length(),
+            )?,
+        };
+        let values = vectors
+            .values()
+            .as_primitive::<arrow_array::types::Float32Type>();
+        let registration = match RegisteredHostBuffer::try_new(values.values()) {
+            Ok(registration) => Some(registration),
+            Err(error) => {
+                log::debug!("Using pageable memory for cuVS input: {error}");
+                None
+            }
+        };
+        Ok(Some(Self {
+            registration,
+            vectors,
+            row_ids,
+        }))
+    }
+}
+
+async fn prepare_batches(
+    dataset: Dataset,
+    column: String,
+    batch_size: usize,
+    dimension: usize,
+    filter_nan: bool,
+    sender: mpsc::Sender<PreparedBatch>,
+) -> Result<()> {
+    let mut fragments = dataset.fragments().iter().peekable();
+    let row_bytes = dimension * size_of::<f32>();
+    let workers = available_workers(4);
+    // Lance may read a whole fragment eagerly. Bound the projected bytes in
+    // one scan, allowing an oversized or unsized fragment to run by itself.
+    while fragments.peek().is_some() {
+        let mut window = Vec::new();
+        let mut bytes = 0usize;
+        while let Some(fragment) = fragments.peek() {
+            let size = fragment
+                .physical_rows
+                .map_or(SCAN_WINDOW_BYTES, |rows| rows.saturating_mul(row_bytes));
+            if !window.is_empty() && bytes.saturating_add(size) > SCAN_WINDOW_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(size);
+            window.push((*fragment).clone());
+            fragments.next();
+        }
+        let mut scanner = dataset.scan();
+        scanner.with_fragments(window).project(&[&column])?;
+        scanner
+            .with_row_id()
+            .scan_in_order(false)
+            .batch_size(batch_size)
+            .batch_readahead(SCAN_BATCH_READAHEAD);
+        let mut prepared = scanner
+            .try_into_stream()
+            .await?
+            .map(|batch| {
+                let column = column.clone();
+                async move {
+                    let batch = batch?;
+                    tokio::task::spawn_blocking(move || {
+                        PreparedBatch::try_new(batch, &column, filter_nan)
+                    })
+                    .await
+                    .map_err(|error| Error::io(format!("cuVS batch preparation failed: {error}")))?
+                }
+            })
+            .buffer_unordered(workers);
+        while let Some(batch) = prepared.try_next().await? {
+            if let Some(batch) = batch
+                && sender.send(batch).await.is_err()
+            {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+struct TransformBuffers {
+    copy_stream: CudaStream,
+    slots: Vec<DeviceSlot>,
+}
+
+impl Drop for TransformBuffers {
+    fn drop(&mut self) {
+        // RMM frees the tensors on the compute stream. Any staged copy must
+        // stop using them first, including when the caller cancels the build.
+        let _ = self.copy_stream.synchronize();
+    }
+}
+
+struct DeviceSlot {
+    input: DeviceTensor<f32>,
+    labels: DeviceTensor<u32>,
+    codes: DeviceTensor<u8>,
+}
+
+struct HostSlot {
+    device_slot: usize,
+    input_ready: CudaEvent,
+    output_ready: CudaEvent,
+    labels: PinnedHostBuffer<u32>,
+    codes: PinnedHostBuffer<u8>,
+    input: Option<PreparedBatch>,
+    output_pending: bool,
+}
+
+// SAFETY: A slot has exclusive ownership of its pinned buffers and CUDA events.
+// Synchronizing an event on the drain thread waits for the device to stop using
+// those buffers. The device tensors and cuVS index stay on the driver thread.
+unsafe impl Send for HostSlot {}
+
+impl HostSlot {
+    fn stage(
+        &mut self,
+        device: &mut DeviceSlot,
+        copy_stream: &CudaStream,
+        batch: PreparedBatch,
+    ) -> Result<()> {
+        let dim = batch.vectors.value_length() as usize;
+        device.input.set_shape(&[batch.vectors.len(), dim])?;
+        let values = batch.vectors.values().as_primitive::<Float32Type>();
+        let result = device
+            .input
+            .copy_from_host_async(copy_stream.raw(), values.values())
+            .and_then(|()| self.input_ready.record(copy_stream.raw()));
+        if result.is_err() {
+            copy_stream.synchronize()?;
+        }
+        result?;
+        self.input = Some(batch);
+        Ok(())
+    }
+
+    fn transform(&mut self, device: &mut DeviceSlot, trained: &TrainedIvfPqIndex) -> Result<()> {
+        let rows = self.input.as_ref().expect("input was staged").row_ids.len();
+        let code_width = trained.pq_code_width();
+        device.labels.set_shape(&[rows])?;
+        device.codes.set_shape(&[rows, code_width])?;
+        let stream = trained.compute_stream.raw();
+        self.input_ready.make_stream_wait(stream)?;
+        let result = (|| {
+            check_cuvs(
+                unsafe {
+                    cuvs_sys::cuvsIvfPqTransform(
+                        trained.resources.0,
+                        trained.index.raw,
+                        device.input.as_mut_ptr(),
+                        device.labels.as_mut_ptr(),
+                        device.codes.as_mut_ptr(),
+                    )
+                },
+                "encode IVF_PQ batch",
+            )?;
+            device
+                .labels
+                .copy_to_host_async(stream, self.labels.prefix_mut(rows)?)?;
+            device
+                .codes
+                .copy_to_host_async(stream, self.codes.prefix_mut(rows * code_width)?)?;
+            self.output_ready.record(stream)
+        })();
+        if result.is_err() {
+            trained.compute_stream.synchronize()?;
+        }
+        result?;
+        self.output_pending = true;
+        Ok(())
+    }
+
+    fn drain(&mut self, code_width: usize) -> Result<RecordBatch> {
+        self.output_ready.synchronize()?;
+        self.output_pending = false;
+        let PreparedBatch {
+            registration,
+            row_ids,
+            ..
+        } = self.input.take().expect("output was queued");
+        drop(registration);
+        let rows = row_ids.len();
+        let labels = UInt32Array::from_iter_values(self.labels.prefix(rows)?.iter().copied());
+        let codes =
+            UInt8Array::from_iter_values(self.codes.prefix(rows * code_width)?.iter().copied());
+        let codes = FixedSizeListArray::try_new_from_values(codes, code_width as i32)?;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(PART_ID_COLUMN, DataType::UInt32, false),
+            Field::new(PQ_CODE_COLUMN, codes.data_type().clone(), true),
+        ]));
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![row_ids, Arc::new(labels), Arc::new(codes)],
+        )?)
+    }
+}
+
+impl Drop for HostSlot {
+    fn drop(&mut self) {
+        if self.output_pending {
+            let _ = self.output_ready.synchronize();
+        } else if self.input.is_some() {
+            let _ = self.input_ready.synchronize();
+        }
+    }
+}
+
+async fn transform_batches(
+    trained: &TrainedIvfPqIndex,
+    batch_size: usize,
+    mut prepared: mpsc::Receiver<PreparedBatch>,
+    outputs: mpsc::Sender<HostSlot>,
+    mut recycled: mpsc::Receiver<HostSlot>,
+) -> Result<()> {
+    let device = trained.compute_stream.device();
+    let _device = DeviceGuard::select(device)?;
+    let mut buffers = TransformBuffers {
+        copy_stream: CudaStream::try_new(device)?,
+        slots: Vec::new(),
+    };
+    let mut free = Vec::new();
+    let mut staged = None;
+    let code_width = trained.pq_code_width();
+    let code_capacity = batch_size
+        .checked_mul(code_width)
+        .ok_or_else(|| Error::invalid_input("cuVS PQ batch size exceeds usize"))?;
+    loop {
+        let mut slot = if let Some(slot) = staged.take() {
+            slot
+        } else {
+            let Some(batch) = prepared.recv().await else {
+                break;
+            };
+            if buffers.slots.is_empty() {
+                for device_slot in 0..TRANSFORM_SLOTS {
+                    buffers.slots.push(DeviceSlot {
+                        input: DeviceTensor::try_new(
+                            &trained.resources,
+                            device,
+                            &[batch_size, trained.dimension],
+                        )?,
+                        labels: DeviceTensor::try_new(&trained.resources, device, &[batch_size])?,
+                        codes: DeviceTensor::try_new(
+                            &trained.resources,
+                            device,
+                            &[batch_size, code_width],
+                        )?,
+                    });
+                    free.push(HostSlot {
+                        device_slot,
+                        input_ready: CudaEvent::try_new()?,
+                        output_ready: CudaEvent::try_new()?,
+                        labels: PinnedHostBuffer::try_new(batch_size)?,
+                        codes: PinnedHostBuffer::try_new(code_capacity)?,
+                        input: None,
+                        output_pending: false,
+                    });
+                }
+                // The copy stream can use the input tensors once RMM's
+                // allocations on the compute stream have completed.
+                trained.compute_stream.synchronize()?;
+            }
+            let mut slot = match free.pop() {
+                Some(slot) => slot,
+                None => match recycled.recv().await {
+                    Some(slot) => slot,
+                    None => return Ok(()),
+                },
+            };
+            slot.stage(
+                &mut buffers.slots[slot.device_slot],
+                &buffers.copy_stream,
+                batch,
+            )?;
+            slot
+        };
+        // cuVS blocks until the transform finishes. Stage the next prepared
+        // batch on the copy stream before starting this transform.
+        if let Some(mut next) = free.pop().or_else(|| recycled.try_recv().ok()) {
+            if let Ok(batch) = prepared.try_recv() {
+                next.stage(
+                    &mut buffers.slots[next.device_slot],
+                    &buffers.copy_stream,
+                    batch,
+                )?;
+                staged = Some(next);
+            } else {
+                free.push(next);
+            }
+        }
+        slot.transform(&mut buffers.slots[slot.device_slot], trained)?;
+        if outputs.send(slot).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn append_batches(
+    mut artifact: PartitionArtifactBuilder,
+    code_width: usize,
+    mut outputs: mpsc::Receiver<HostSlot>,
+    recycled: mpsc::Sender<HostSlot>,
+) -> Result<PartitionArtifactBuilder> {
+    while let Some(mut slot) = outputs.recv().await {
+        let (slot, batch) = tokio::task::spawn_blocking(move || {
+            let batch = slot.drain(code_width)?;
+            Ok::<_, Error>((slot, batch))
+        })
+        .await
+        .map_err(|error| Error::io(format!("cuVS batch drain failed: {error}")))??;
+        let _ = recycled.send(slot).await;
+        artifact.append_batch(&batch).await?;
+    }
+    Ok(artifact)
+}
+
 /// Build a partition-local IVF_PQ artifact from a trained model.
 ///
-/// The output artifact is intended to be consumed by Lance's
-/// `precomputed_partition_artifact_uri` finalization path.
-///
-/// # Errors
-///
-/// Returns an error when scanning, encoding, or writing the artifact fails.
-///
-/// # Example
-///
-/// ```no_run
-/// # use lance::dataset::Dataset;
-/// # use lance_cuvs::{assign_ivf_pq_to_artifact, train_ivf_pq};
-/// # use lance_linalg::distance::DistanceType;
-/// # async fn demo(dataset: &Dataset) -> lance_core::Result<()> {
-/// let training = train_ivf_pq(
-///     dataset,
-///     "vector",
-///     256,
-///     DistanceType::L2,
-///     16,
-///     256,
-///     50,
-///     8,
-///     true,
-/// )
-/// .await?;
-/// let files = assign_ivf_pq_to_artifact(
-///     dataset,
-///     "vector",
-///     &training,
-///     "/tmp/lance-cuvs-artifact",
-///     1024 * 128,
-///     true,
-/// )
-/// .await?;
-/// assert!(!files.is_empty());
-/// # Ok(())
-/// # }
-/// ```
+/// Pass the artifact URI and model arrays to Lance to finalize the index.
 pub async fn assign_ivf_pq_to_artifact(
     dataset: &Dataset,
     column: &str,
@@ -866,120 +813,81 @@ pub async fn assign_ivf_pq_to_artifact(
     filter_nan: bool,
     storage_options: Option<&HashMap<String, String>>,
 ) -> Result<Vec<String>> {
-    let registry = Arc::new(lance_io::object_store::ObjectStoreRegistry::default());
-    let params = if let Some(storage_options) = storage_options {
-        lance_io::object_store::ObjectStoreParams {
-            storage_options_accessor: Some(Arc::new(
-                lance_io::object_store::StorageOptionsAccessor::with_static_options(
-                    storage_options.clone(),
-                ),
-            )),
-            ..Default::default()
-        }
-    } else {
-        lance_io::object_store::ObjectStoreParams::default()
-    };
-    let (object_store, root_dir) =
-        lance::io::ObjectStore::from_uri_and_params(registry, artifact_uri, &params)
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
-    if !object_store.is_local() {
-        return Err(Error::not_supported(
-            "partition artifact builds currently require a local filesystem artifact_uri",
+    if batch_size == 0 {
+        return Err(Error::invalid_input(
+            "cuVS batch_size must be greater than zero",
         ));
     }
-
-    std::fs::create_dir_all(to_local_path(&root_dir))
-        .map_err(|error| Error::io(format!("failed to create artifact directory: {error}")))?;
-
-    let (tx, rx) = mpsc::channel::<Result<RecordBatch>>(PIPELINE_SLOTS);
-    let mut shuffler = IvfShuffler::try_new(
-        trained.num_partitions as u32,
-        Some(root_dir.clone()),
-        true,
-        None,
-    )?;
-    shuffler = shuffler.with_format_version(LanceFileVersion::V2_0);
-
-    let shuffle_task = tokio::spawn(async move {
-        shuffler.write_unsorted_stream(rx).await?;
-        shuffler
-            .write_partitioned_shuffles(PARTITION_ARTIFACT_SHUFFLE_BATCHES_PER_FILE, PIPELINE_SLOTS)
-            .await
-    });
-
-    let produce_result =
-        for_each_transformed_batch(dataset, column, trained, batch_size, filter_nan, |batch| {
-            let mut tx = tx.clone();
-            async move {
-                tx.send(Ok(batch)).await.map_err(|error| {
-                    Error::io(format!("failed to forward transformed batch: {error}"))
-                })
-            }
-        })
-        .await;
-    drop(tx);
-
-    produce_result?;
-    write_partition_artifact_metadata(artifact_uri, trained, storage_options).await?;
-
-    let mut files = shuffle_task
-        .await
-        .map_err(|error| Error::io(format!("partition artifact shuffle task failed: {error}")))??;
-
-    let unsorted_path = root_dir.child(PARTITION_ARTIFACT_UNSORTED_FILE_NAME);
-    let unsorted_local_path = to_local_path(&unsorted_path);
-    if std::path::Path::new(&unsorted_local_path).exists() {
-        std::fs::remove_file(&unsorted_local_path).map_err(|error| {
-            Error::io(format!(
-                "failed to remove temporary unsorted buffer: {error}"
-            ))
-        })?;
+    let dimension = vector_dimension(dataset, column)?;
+    if dimension != trained.dimension {
+        return Err(Error::invalid_input(format!(
+            "cuVS model dimension {} does not match column dimension {dimension}",
+            trained.dimension
+        )));
     }
-
-    files.push(PARTITION_ARTIFACT_METADATA_FILE_NAME.to_string());
-    Ok(files)
+    let code_width = trained.pq_code_width();
+    let artifact = PartitionArtifactBuilder::try_new(
+        artifact_uri,
+        trained.num_partitions,
+        code_width,
+        storage_options,
+    )
+    .await?;
+    let (prepared_tx, prepared_rx) = mpsc::channel(available_workers(4));
+    let (output_tx, output_rx) = mpsc::channel(TRANSFORM_SLOTS);
+    let (recycle_tx, recycle_rx) = mpsc::channel(TRANSFORM_SLOTS);
+    let prepare = AbortOnDropHandle::new(tokio::spawn(prepare_batches(
+        dataset.clone(),
+        column.to_owned(),
+        batch_size,
+        dimension,
+        filter_nan,
+        prepared_tx,
+    )));
+    let append = AbortOnDropHandle::new(tokio::spawn(append_batches(
+        artifact, code_width, output_rx, recycle_tx,
+    )));
+    let (_, _, mut artifact) = futures::try_join!(
+        async {
+            prepare
+                .await
+                .map_err(|error| Error::io(format!("cuVS prepare task failed: {error}")))?
+        },
+        transform_batches(trained, batch_size, prepared_rx, output_tx, recycle_rx),
+        async {
+            append
+                .await
+                .map_err(|error| Error::io(format!("cuVS append task failed: {error}")))?
+        },
+    )?;
+    // Only publish the manifest after every stage has completed successfully.
+    // Lance receives the model separately as Arrow arrays.
+    artifact.finish("", None).await
 }
 
-/// Execute a full backend build request.
-///
-/// This convenience entrypoint wraps training and artifact construction behind
-/// [`VectorBuildBackend`]. It still stops before Lance finalization.
-///
-/// # Example
-///
-/// ```no_run
-/// # use lance::dataset::Dataset;
-/// # use lance_cuvs::{
-/// #     build_vector_index, IvfPqBuildParams, VectorIndexBuildParams, VectorIndexKind,
-/// # };
-/// # use lance_linalg::distance::DistanceType;
-/// # async fn demo(dataset: &Dataset) -> lance_core::Result<()> {
-/// let output = build_vector_index(
-///     dataset,
-///     VectorIndexBuildParams {
-///         column: "vector".to_string(),
-///         kind: VectorIndexKind::IvfPq(IvfPqBuildParams {
-///             num_partitions: 256,
-///             metric_type: DistanceType::L2,
-///             num_sub_vectors: 16,
-///             sample_rate: 256,
-///             max_iters: 50,
-///             num_bits: 8,
-///         }),
-///         artifact_uri: "/tmp/lance-cuvs-artifact".to_string(),
-///         batch_size: 1024 * 128,
-///         filter_nan: true,
-///     },
-/// )
-/// .await?;
-/// assert!(!output.files().is_empty());
-/// # Ok(())
-/// # }
-/// ```
+/// Execute training and artifact generation as one backend build request.
 pub async fn build_vector_index(
     dataset: &Dataset,
     params: VectorIndexBuildParams,
 ) -> Result<VectorIndexBuildOutput> {
     CuvsVectorBuildBackend.build(dataset, params).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn training_sample_covers_disjoint_ranges_with_a_partial_last_chunk() {
+        let num_rows = 20_000;
+        let sample_rows = 17_000;
+        let ranges = training_sample_ranges(num_rows, sample_rows);
+        assert_eq!(ranges.first().unwrap().start, 0);
+        assert_eq!(ranges.last().unwrap().end, num_rows as u64);
+        assert_eq!(
+            ranges.iter().map(|r| r.end - r.start).sum::<u64>(),
+            sample_rows as u64
+        );
+        assert!(ranges.windows(2).all(|pair| pair[0].end <= pair[1].start));
+    }
 }

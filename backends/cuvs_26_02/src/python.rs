@@ -102,12 +102,28 @@ fn parse_distance_type(metric: &str) -> PyResult<DistanceType> {
     }
 }
 
+async fn load_dataset(
+    uri: &str,
+    version: Option<u64>,
+    storage_options: Option<HashMap<String, String>>,
+) -> lance::Result<lance::Dataset> {
+    let mut builder = DatasetBuilder::from_uri(uri);
+    if let Some(version) = version {
+        builder = builder.with_version(version);
+    }
+    if let Some(storage_options) = storage_options {
+        builder = builder.with_storage_options(storage_options);
+    }
+    builder.load().await
+}
+
 #[pyfunction]
 #[pyo3(
     signature = (
         dataset_uri,
         column,
         *,
+        dataset_version = None,
         metric_type = "L2",
         num_partitions,
         num_sub_vectors,
@@ -125,6 +141,7 @@ fn train_ivf_pq_py(
     py: Python<'_>,
     dataset_uri: &str,
     column: &str,
+    dataset_version: Option<u64>,
     metric_type: &str,
     num_partitions: usize,
     num_sub_vectors: usize,
@@ -138,13 +155,9 @@ fn train_ivf_pq_py(
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
 
-    let mut builder = DatasetBuilder::from_uri(dataset_uri);
-    if let Some(storage_options) = storage_options {
-        builder = builder.with_storage_options(storage_options);
-    }
     let dataset = runtime
-        .block_on(builder.load())
-        .map_err(|error: lance::Error| PyRuntimeError::new_err(error.to_string()))?;
+        .block_on(load_dataset(dataset_uri, dataset_version, storage_options))
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let trained = runtime
         .block_on(train_ivf_pq(
             &dataset,
@@ -170,6 +183,7 @@ fn train_ivf_pq_py(
         *,
         artifact_uri,
         training,
+        dataset_version = None,
         batch_size = 1024 * 128,
         filter_nan = true,
         storage_options = None,
@@ -183,6 +197,7 @@ fn build_ivf_pq_artifact<'py>(
     column: &str,
     artifact_uri: &str,
     training: PyRef<'py, PyTrainedIvfPqIndex>,
+    dataset_version: Option<u64>,
     batch_size: usize,
     filter_nan: bool,
     storage_options: Option<HashMap<String, String>>,
@@ -190,13 +205,13 @@ fn build_ivf_pq_artifact<'py>(
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
 
-    let mut builder = DatasetBuilder::from_uri(dataset_uri);
-    if let Some(storage_options) = storage_options.clone() {
-        builder = builder.with_storage_options(storage_options);
-    }
     let dataset = runtime
-        .block_on(builder.load())
-        .map_err(|error: lance::Error| PyRuntimeError::new_err(error.to_string()))?;
+        .block_on(load_dataset(
+            dataset_uri,
+            dataset_version,
+            storage_options.clone(),
+        ))
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let files = runtime
         .block_on(assign_ivf_pq_to_artifact(
             &dataset,
@@ -219,7 +234,9 @@ fn build_ivf_pq_artifact<'py>(
 }
 
 #[pymodule]
-fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let _ = env_logger::Builder::from_env(env_logger::Env::new().filter_or("LANCE_LOG", "warn"))
+        .try_init();
     m.add_class::<PyTrainedIvfPqIndex>()?;
     m.add_class::<PyPartitionArtifactBuildOutput>()?;
     m.add_function(wrap_pyfunction!(train_ivf_pq_py, m)?)?;

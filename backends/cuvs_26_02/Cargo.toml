@@ -4,7 +4,7 @@ version = "0.0.0-dev"
 edition = "2024"
 authors = ["Lance Devs <dev@lance.org>"]
 license = "Apache-2.0"
-rust-version = "1.91"
+rust-version = "1.98"
 publish = false
 
 [lib]
@@ -13,31 +13,29 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = []
-python = ["dep:arrow-pyarrow", "dep:pyo3"]
+python = ["dep:arrow-pyarrow", "dep:env_logger", "dep:pyo3"]
 
 [dependencies]
-arrow = "57.0.0"
-arrow-array = "57.0.0"
-arrow-buffer = "57.0.0"
-arrow-schema = "57.0.0"
-arrow-pyarrow = { version = "57.3.0", optional = true }
+arrow = "59.2.0"
+arrow-array = "59.2.0"
+arrow-schema = "59.2.0"
+arrow-pyarrow = { version = "59.2.0", optional = true }
 cuvs = "=26.2.0"
 cuvs-sys = "=26.2.0"
+env_logger = { version = "0.11", optional = true }
 futures = "0.3"
-half = { version = "2.5", default-features = false, features = ["num-traits", "std"] }
 # This crate depends on unreleased Lance vector-build APIs. Keep the Rust-side
 # Lance dependencies pinned until those APIs stabilize.
-lance = { git = "https://github.com/lance-format/lance.git", rev = "6112a34bfe38618f07c099217dc3d89fd39ca6bb" }
-lance-arrow = { git = "https://github.com/lance-format/lance.git", rev = "6112a34bfe38618f07c099217dc3d89fd39ca6bb" }
-lance-core = { git = "https://github.com/lance-format/lance.git", rev = "6112a34bfe38618f07c099217dc3d89fd39ca6bb" }
-lance-file = { git = "https://github.com/lance-format/lance.git", rev = "6112a34bfe38618f07c099217dc3d89fd39ca6bb" }
-lance-index = { git = "https://github.com/lance-format/lance.git", rev = "6112a34bfe38618f07c099217dc3d89fd39ca6bb" }
-lance-io = { git = "https://github.com/lance-format/lance.git", rev = "6112a34bfe38618f07c099217dc3d89fd39ca6bb" }
-lance-linalg = { git = "https://github.com/lance-format/lance.git", rev = "6112a34bfe38618f07c099217dc3d89fd39ca6bb" }
+lance = { git = "https://github.com/lance-format/lance.git", rev = "79ce0f655ecb90201a26c004bb161d98afa82494" }
+lance-arrow = { git = "https://github.com/lance-format/lance.git", rev = "79ce0f655ecb90201a26c004bb161d98afa82494" }
+lance-core = { git = "https://github.com/lance-format/lance.git", rev = "79ce0f655ecb90201a26c004bb161d98afa82494" }
+lance-index = { git = "https://github.com/lance-format/lance.git", rev = "79ce0f655ecb90201a26c004bb161d98afa82494" }
+lance-linalg = { git = "https://github.com/lance-format/lance.git", rev = "79ce0f655ecb90201a26c004bb161d98afa82494" }
+libc = "0.2"
 log = "0.4"
-ndarray = { version = "0.16.1", features = ["matrixmultiply-threading"] }
-pyo3 = { version = "0.26", optional = true, features = [
+pyo3 = { version = "0.29", optional = true, features = [
     "extension-module",
     "abi3-py312",
 ] }
-tokio = { version = "1.48", features = ["rt-multi-thread"] }
+tokio = { version = "1.48", features = ["rt-multi-thread", "sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
