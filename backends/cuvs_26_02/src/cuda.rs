@@ -148,6 +148,16 @@ impl HostTensorView {
     }
 }
 
+impl Drop for HostTensorView {
+    fn drop(&mut self) {
+        // cuVS owns the shape and strides of exported tensors. Its deleter
+        // releases that metadata while the index still owns the device data.
+        if let Some(deleter) = self.tensor.deleter {
+            unsafe { deleter(&mut self.tensor) };
+        }
+    }
+}
+
 pub(crate) trait DlElement: Copy + Default {
     fn dl_dtype() -> cuvs_sys::DLDataType;
 }

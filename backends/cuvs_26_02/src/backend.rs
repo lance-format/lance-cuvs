@@ -485,9 +485,7 @@ impl PreparedBatch {
                 vectors.value_length(),
             )?,
         };
-        let values = vectors
-            .values()
-            .as_primitive::<arrow_array::types::Float32Type>();
+        let values = vectors.values().as_primitive::<Float32Type>();
         let registration = match RegisteredHostBuffer::try_new(values.values()) {
             Ok(registration) => Some(registration),
             Err(error) => {
@@ -660,10 +658,11 @@ impl HostSlot {
         self.output_pending = false;
         let PreparedBatch {
             registration,
+            vectors,
             row_ids,
-            ..
         } = self.input.take().expect("output was queued");
         drop(registration);
+        drop(vectors);
         let rows = row_ids.len();
         let labels = UInt32Array::from_iter_values(self.labels.prefix(rows)?.iter().copied());
         let codes =
