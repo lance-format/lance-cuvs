@@ -7,7 +7,9 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from threading import Event, Thread
 from uuid import uuid4
 
 import lance
@@ -15,6 +17,7 @@ import lance_cuvs
 import numpy as np
 import pyarrow as pa
 import pytest
+from lance.file import LanceFileReader
 
 DIM = 16
 ROWS = 4096
@@ -110,12 +113,12 @@ def test_train_and_build_ivf_pq_artifact(tmp_path: Path) -> None:
         assert (artifact_uri / relative_path).is_file(), relative_path
 
 
-def _vector_table(vectors: np.ndarray) -> pa.Table:
+def _vector_table(vectors: np.ndarray, mask: pa.BooleanArray | None = None) -> pa.Table:
     return pa.table(
         {
             "id": pa.array(np.arange(len(vectors))),
             "vector": pa.FixedSizeListArray.from_arrays(
-                pa.array(vectors.ravel()), vectors.shape[1]
+                pa.array(vectors.ravel()), vectors.shape[1], mask=mask
             ),
         }
     )
@@ -125,9 +128,11 @@ def _vector_table(vectors: np.ndarray) -> pa.Table:
 def test_backend_reads_a_pinned_branch_version(tmp_path: Path) -> None:
     _require_gpu()
 
-    table = _vector_table(
-        np.random.default_rng(23).standard_normal((ROWS, DIM), dtype=np.float32)
-    )
+    null_id, nan_id, infinite_id = 17, 333, 2037
+    vectors = np.random.default_rng(23).standard_normal((ROWS, DIM), dtype=np.float32)
+    vectors[nan_id, 0] = np.nan
+    vectors[infinite_id, 0] = np.inf
+    table = _vector_table(vectors, mask=pa.array(np.arange(ROWS) == null_id))
     branch = lance.write_dataset(table, tmp_path / "dataset").create_branch("snapshot")
     version = branch.version
     branch.delete("id >= 0")
@@ -144,7 +149,7 @@ def test_backend_reads_a_pinned_branch_version(tmp_path: Path) -> None:
         max_iters=10,
     )
     artifact_path = tmp_path / "artifact"
-    lance_cuvs.build_ivf_pq_artifact(
+    artifact = lance_cuvs.build_ivf_pq_artifact(
         branch.uri,
         "vector",
         dataset_version=version,
@@ -153,8 +158,75 @@ def test_backend_reads_a_pinned_branch_version(tmp_path: Path) -> None:
         artifact_uri=artifact_path,
         batch_size=333,
     )
+    expected_ids = set(range(ROWS)) - {null_id, nan_id, infinite_id}
     manifest = json.loads((artifact_path / "manifest.json").read_text())
-    assert sum(partition["num_rows"] for partition in manifest["partitions"]) == ROWS
+    assert sum(partition["num_rows"] for partition in manifest["partitions"]) == len(
+        expected_ids
+    )
+    row_ids = []
+    for filename in artifact.files:
+        if filename.endswith(".lance"):
+            reader = LanceFileReader(str(artifact_path / filename), columns=["_rowid"])
+            row_ids.extend(reader.read_all().to_table()["_rowid"].to_pylist())
+    assert sorted(row_ids) == sorted(expected_ids)
+
+
+def _call_while_checking_python_progress(native_function, **kwargs):
+    ready, entered, progressed = Event(), Event(), Event()
+
+    def run_python():
+        ready.set()
+        entered.wait()
+        progressed.set()
+
+    def on_native_call(_frame, event, function):
+        if event == "c_call" and function is native_function:
+            entered.set()
+
+    worker = Thread(target=run_python, daemon=True)
+    worker.start()
+    ready.wait()
+    profile = sys.getprofile()
+    interval = sys.getswitchinterval()
+    try:
+        # Wake the waiter at native entry and prevent ordinary bytecode
+        # scheduling from satisfying this check before or after the call.
+        sys.setswitchinterval(30)
+        sys.setprofile(on_native_call)
+        output = native_function(**kwargs)
+        assert progressed.is_set(), f"{native_function.__name__} held the GIL"
+        return output
+    finally:
+        sys.setprofile(profile)
+        sys.setswitchinterval(interval)
+        entered.set()
+        worker.join()
+
+
+@pytest.mark.gpu
+def test_cuvs_native_calls_release_the_gil(tmp_path: Path) -> None:
+    _require_gpu()
+    from lance_cuvs._loader import load_backend
+
+    backend = load_backend()
+    vectors = np.random.default_rng(57).standard_normal((ROWS, DIM), dtype=np.float32)
+    uri = str(tmp_path / "dataset")
+    lance.write_dataset(_vector_table(vectors), uri)
+    training = _call_while_checking_python_progress(
+        backend._train_ivf_pq,
+        dataset_uri=uri,
+        column="vector",
+        num_partitions=NUM_PARTITIONS,
+        num_sub_vectors=NUM_SUB_VECTORS,
+    )
+    _call_while_checking_python_progress(
+        backend._build_ivf_pq_artifact,
+        dataset_uri=uri,
+        column="vector",
+        training=training,
+        artifact_uri=str(tmp_path / "artifact"),
+        batch_size=333,
+    )
 
 
 def _indexed_recall(

@@ -13,7 +13,7 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = []
-python = ["dep:arrow-pyarrow", "dep:env_logger", "dep:pyo3"]
+python = ["dep:arrow-pyarrow", "dep:env_logger", "dep:pyo3", "dep:send_wrapper"]
 
 [dependencies]
 arrow = "59.2.0"
@@ -37,5 +37,6 @@ pyo3 = { version = "0.29", optional = true, features = [
     "extension-module",
     "abi3-py312",
 ] }
+send_wrapper = { version = "0.6", optional = true }
 tokio = { version = "1.48", features = ["rt-multi-thread", "sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }

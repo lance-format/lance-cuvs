@@ -11,7 +11,9 @@ use lance_linalg::distance::DistanceType;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
+use send_wrapper::SendWrapper;
 use std::collections::HashMap;
+use tokio::runtime::Runtime;
 
 #[pyclass(
     name = "IvfPqTrainingOutput",
@@ -117,6 +119,10 @@ async fn load_dataset(
     builder.load().await
 }
 
+fn runtime() -> lance::Result<Runtime> {
+    Runtime::new().map_err(|error| lance::Error::io(error.to_string()))
+}
+
 #[pyfunction]
 #[pyo3(
     signature = (
@@ -139,8 +145,8 @@ async fn load_dataset(
 #[allow(clippy::too_many_arguments)]
 fn train_ivf_pq_py(
     py: Python<'_>,
-    dataset_uri: &str,
-    column: &str,
+    dataset_uri: String,
+    column: String,
     dataset_version: Option<u64>,
     metric_type: &str,
     num_partitions: usize,
@@ -152,27 +158,35 @@ fn train_ivf_pq_py(
     storage_options: Option<HashMap<String, String>>,
 ) -> PyResult<Py<PyTrainedIvfPqIndex>> {
     let metric_type = parse_distance_type(metric_type)?;
-    let runtime = tokio::runtime::Runtime::new()
+    // PyO3 uses Send to approximate Ungil on stable Rust. The wrapper only
+    // contains a native model and permits access or destruction on this thread.
+    let trained = py
+        .detach(move || {
+            runtime()?.block_on(async {
+                let dataset = load_dataset(&dataset_uri, dataset_version, storage_options).await?;
+                train_ivf_pq(
+                    &dataset,
+                    &column,
+                    num_partitions,
+                    metric_type,
+                    num_sub_vectors,
+                    sample_rate,
+                    max_iters,
+                    num_bits,
+                    filter_nan,
+                )
+                .await
+                .map(SendWrapper::new)
+            })
+        })
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
 
-    let dataset = runtime
-        .block_on(load_dataset(dataset_uri, dataset_version, storage_options))
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    let trained = runtime
-        .block_on(train_ivf_pq(
-            &dataset,
-            column,
-            num_partitions,
-            metric_type,
-            num_sub_vectors,
-            sample_rate,
-            max_iters,
-            num_bits,
-            filter_nan,
-        ))
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-
-    Py::new(py, PyTrainedIvfPqIndex { inner: trained })
+    Py::new(
+        py,
+        PyTrainedIvfPqIndex {
+            inner: trained.take(),
+        },
+    )
 }
 
 #[pyfunction]
@@ -193,41 +207,42 @@ fn train_ivf_pq_py(
 #[allow(clippy::too_many_arguments)]
 fn build_ivf_pq_artifact<'py>(
     py: Python<'py>,
-    dataset_uri: &str,
-    column: &str,
-    artifact_uri: &str,
+    dataset_uri: String,
+    column: String,
+    artifact_uri: String,
     training: PyRef<'py, PyTrainedIvfPqIndex>,
     dataset_version: Option<u64>,
     batch_size: usize,
     filter_nan: bool,
     storage_options: Option<HashMap<String, String>>,
 ) -> PyResult<Py<PyPartitionArtifactBuildOutput>> {
-    let runtime = tokio::runtime::Runtime::new()
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-
-    let dataset = runtime
-        .block_on(load_dataset(
-            dataset_uri,
-            dataset_version,
-            storage_options.clone(),
-        ))
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    let files = runtime
-        .block_on(assign_ivf_pq_to_artifact(
-            &dataset,
-            column,
-            &training.inner,
-            artifact_uri,
-            batch_size,
-            filter_nan,
-            storage_options.as_ref(),
-        ))
+    // Keep the PyRef attached here. Only lend the native model to the
+    // detached closure, which runs synchronously on the calling thread.
+    let trained = SendWrapper::new(&training.inner);
+    let artifact_path = &artifact_uri;
+    let files = py
+        .detach(move || {
+            runtime()?.block_on(async {
+                let dataset =
+                    load_dataset(&dataset_uri, dataset_version, storage_options.clone()).await?;
+                assign_ivf_pq_to_artifact(
+                    &dataset,
+                    &column,
+                    *trained,
+                    artifact_path,
+                    batch_size,
+                    filter_nan,
+                    storage_options.as_ref(),
+                )
+                .await
+            })
+        })
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
 
     Py::new(
         py,
         PyPartitionArtifactBuildOutput {
-            artifact_uri: artifact_uri.to_string(),
+            artifact_uri,
             files,
         },
     )
