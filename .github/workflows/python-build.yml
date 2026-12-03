@@ -77,8 +77,37 @@ jobs:
       - name: Test root wheel in a clean environment
         run: just test-loader-wheel
 
+  build-lance-test-wheel:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            just libprotobuf-dev protobuf-compiler
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Build the pinned Lance Python test wheel
+        run: just build-lance-test-wheel
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lance-test-wheel
+          path: dist/lance-test/*.whl
+          if-no-files-found: error
+
   test-gpu-wheel:
-    needs: build-wheels
+    needs: [build-wheels, build-lance-test-wheel]
     runs-on: ubuntu-24.04-4x-gpu
 
     steps:
@@ -126,7 +155,12 @@ jobs:
           name: python-wheels-dist
           path: dist
 
-      - name: Test published wheels on a GPU runner
+      - uses: actions/download-artifact@v4
+        with:
+          name: lance-test-wheel
+          path: dist/lance-test
+
+      - name: Test wheels on a GPU runner
         env:
           LANCE_CUVS_REQUIRE_GPU: "1"
         run: just test-gpu-wheel

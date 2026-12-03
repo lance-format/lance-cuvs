@@ -3,85 +3,112 @@
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float16Type, Float32Type, Float64Type};
-use arrow_array::{Array, FixedSizeListArray};
+use arrow_array::{FixedSizeListArray, Float32Array};
 use arrow_schema::DataType;
 use cuvs::Resources;
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::{Error, Result};
 use lance_linalg::distance::DistanceType;
-use ndarray::{Array2, ArrayView2};
+use std::borrow::Cow;
 use std::ffi::{CStr, c_void};
 use std::marker::PhantomData;
 use std::ptr;
+use std::sync::{Mutex, OnceLock, mpsc};
 
-pub(crate) type CudaEventHandle = *mut c_void;
+use cuvs_sys::{cudaError_t, cudaMemcpyKind, cudaStream_t};
+type CudaEventHandle = *mut c_void;
 
 #[link(name = "cudart")]
 unsafe extern "C" {
-    fn cudaMallocHost(ptr: *mut *mut c_void, size: usize) -> cuvs_sys::cudaError_t;
-    fn cudaFreeHost(ptr: *mut c_void) -> cuvs_sys::cudaError_t;
-    fn cudaEventCreate(event: *mut CudaEventHandle) -> cuvs_sys::cudaError_t;
-    fn cudaEventDestroy(event: CudaEventHandle) -> cuvs_sys::cudaError_t;
-    fn cudaEventRecord(
-        event: CudaEventHandle,
-        stream: cuvs_sys::cudaStream_t,
-    ) -> cuvs_sys::cudaError_t;
-    fn cudaEventSynchronize(event: CudaEventHandle) -> cuvs_sys::cudaError_t;
+    fn cudaGetDevice(device: *mut i32) -> cudaError_t;
+    fn cudaSetDevice(device: i32) -> cudaError_t;
+    fn cudaMallocHost(ptr: *mut *mut c_void, size: usize) -> cudaError_t;
+    fn cudaFreeHost(ptr: *mut c_void) -> cudaError_t;
+    fn cudaMemcpy2DAsync(
+        dst: *mut c_void,
+        dpitch: usize,
+        src: *const c_void,
+        spitch: usize,
+        width: usize,
+        height: usize,
+        kind: cudaMemcpyKind,
+        stream: cudaStream_t,
+    ) -> cudaError_t;
+    fn cudaStreamCreateWithFlags(stream: *mut cudaStream_t, flags: u32) -> cudaError_t;
+    fn cudaStreamDestroy(stream: cudaStream_t) -> cudaError_t;
+    fn cudaStreamSynchronize(stream: cudaStream_t) -> cudaError_t;
+    fn cudaStreamWaitEvent(stream: cudaStream_t, event: CudaEventHandle, flags: u32)
+    -> cudaError_t;
+    fn cudaEventCreateWithFlags(event: *mut CudaEventHandle, flags: u32) -> cudaError_t;
+    fn cudaEventDestroy(event: CudaEventHandle) -> cudaError_t;
+    fn cudaEventRecord(event: CudaEventHandle, stream: cudaStream_t) -> cudaError_t;
+    fn cudaEventSynchronize(event: CudaEventHandle) -> cudaError_t;
+}
+
+pub(crate) fn current_device() -> Result<i32> {
+    let mut device = 0;
+    check_cuda(
+        unsafe { cudaGetDevice(&mut device) },
+        "get current CUDA device",
+    )?;
+    Ok(device)
+}
+
+pub(crate) struct DeviceGuard {
+    previous: Option<i32>,
+    _thread: PhantomData<*mut ()>,
+}
+
+impl DeviceGuard {
+    pub(crate) fn select(device: i32) -> Result<Self> {
+        let previous = current_device()?;
+        let previous = if previous == device {
+            None
+        } else {
+            check_cuda(unsafe { cudaSetDevice(device) }, "select CUDA device")?;
+            Some(previous)
+        };
+        Ok(Self {
+            previous,
+            _thread: PhantomData,
+        })
+    }
+}
+
+impl Drop for DeviceGuard {
+    fn drop(&mut self) {
+        if let Some(device) = self.previous {
+            let _ = unsafe { cudaSetDevice(device) };
+        }
+    }
 }
 
 pub(crate) struct CuvsIvfPqIndex {
     pub(crate) raw: cuvs_sys::cuvsIvfPqIndex_t,
+    device: i32,
 }
 
 impl CuvsIvfPqIndex {
-    pub(crate) fn try_new() -> Result<Self> {
+    pub(crate) fn try_new(device: i32) -> Result<Self> {
         let mut raw = ptr::null_mut();
         check_cuvs(
             unsafe { cuvs_sys::cuvsIvfPqIndexCreate(&mut raw) },
             "create IVF_PQ index",
         )?;
-        Ok(Self { raw })
+        Ok(Self { raw, device })
     }
 }
 
 impl Drop for CuvsIvfPqIndex {
     fn drop(&mut self) {
-        if !self.raw.is_null() {
+        if let Ok(_device) = DeviceGuard::select(self.device) {
             let _ = unsafe { cuvs_sys::cuvsIvfPqIndexDestroy(self.raw) };
         }
     }
 }
 
-pub(crate) enum MatrixBuffer<'a> {
-    Borrowed {
-        values: &'a [f32],
-        rows: usize,
-        cols: usize,
-    },
-    Owned(Array2<f32>),
-}
-
-impl MatrixBuffer<'_> {
-    pub(crate) fn view(&self) -> Result<ArrayView2<'_, f32>> {
-        match self {
-            Self::Borrowed { values, rows, cols } => ArrayView2::from_shape((*rows, *cols), values)
-                .map_err(|error| {
-                    Error::io(format!("failed to create borrowed matrix view: {error}"))
-                }),
-            Self::Owned(array) => Ok(array.view()),
-        }
-    }
-
-    pub(crate) fn rows(&self) -> usize {
-        match self {
-            Self::Borrowed { rows, .. } => *rows,
-            Self::Owned(array) => array.nrows(),
-        }
-    }
-}
-
 pub(crate) struct HostTensorView {
-    shape: Vec<i64>,
+    _shape: Vec<i64>,
     tensor: cuvs_sys::DLManagedTensor,
 }
 
@@ -104,16 +131,28 @@ impl HostTensorView {
             manager_ctx: ptr::null_mut(),
             deleter: None,
         };
-        Self { shape, tensor }
+        Self {
+            _shape: shape,
+            tensor,
+        }
     }
 
     pub(crate) fn as_mut_ptr(&mut self) -> *mut cuvs_sys::DLManagedTensor {
-        debug_assert_eq!(self.shape.len(), self.tensor.dl_tensor.ndim as usize);
         &mut self.tensor
     }
 
     pub(crate) fn tensor(&self) -> &cuvs_sys::DLManagedTensor {
         &self.tensor
+    }
+}
+
+impl Drop for HostTensorView {
+    fn drop(&mut self) {
+        // cuVS owns the shape and strides of exported tensors. Its deleter
+        // releases that metadata while the index still owns the device data.
+        if let Some(deleter) = self.tensor.deleter {
+            unsafe { deleter(&mut self.tensor) };
+        }
     }
 }
 
@@ -151,17 +190,25 @@ impl DlElement for u32 {
     }
 }
 
+fn tensor_bytes<T>(shape: &[usize]) -> Result<usize> {
+    shape
+        .iter()
+        .try_fold(size_of::<T>(), |bytes, &dim| bytes.checked_mul(dim))
+        .ok_or_else(|| Error::invalid_input("device tensor byte size exceeds usize"))
+}
+
 pub(crate) struct DeviceTensor<T: DlElement> {
     shape: Vec<i64>,
     tensor: cuvs_sys::DLManagedTensor,
     capacity_bytes: usize,
+    current_bytes: usize,
     resources: cuvs_sys::cuvsResources_t,
     _marker: PhantomData<T>,
 }
 
 impl<T: DlElement> DeviceTensor<T> {
-    pub(crate) fn try_new(resources: &Resources, shape: &[usize]) -> Result<Self> {
-        let capacity_bytes = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+    pub(crate) fn try_new(resources: &Resources, device: i32, shape: &[usize]) -> Result<Self> {
+        let capacity_bytes = tensor_bytes::<T>(shape)?;
         let mut data = ptr::null_mut();
         check_cuvs(
             unsafe { cuvs_sys::cuvsRMMAlloc(resources.0, &mut data, capacity_bytes) },
@@ -173,7 +220,7 @@ impl<T: DlElement> DeviceTensor<T> {
                 data,
                 device: cuvs_sys::DLDevice {
                     device_type: cuvs_sys::DLDeviceType::kDLCUDA,
-                    device_id: 0,
+                    device_id: device,
                 },
                 ndim: shape.len() as i32,
                 dtype: T::dl_dtype(),
@@ -188,87 +235,60 @@ impl<T: DlElement> DeviceTensor<T> {
             shape,
             tensor,
             capacity_bytes,
+            current_bytes: capacity_bytes,
             resources: resources.0,
             _marker: PhantomData,
         })
     }
 
     pub(crate) fn as_mut_ptr(&mut self) -> *mut cuvs_sys::DLManagedTensor {
-        debug_assert_eq!(self.shape.len(), self.tensor.dl_tensor.ndim as usize);
         &mut self.tensor
     }
 
     pub(crate) fn set_shape(&mut self, shape: &[usize]) -> Result<()> {
-        if shape.len() != self.shape.len() {
-            return Err(Error::io(format!(
-                "device tensor rank mismatch: expected {}, got {}",
-                self.shape.len(),
-                shape.len()
-            )));
-        }
-        let required_bytes = shape.iter().product::<usize>() * std::mem::size_of::<T>();
-        if required_bytes > self.capacity_bytes {
-            return Err(Error::io(format!(
-                "device tensor capacity {} bytes is smaller than requested shape {:?} ({} bytes)",
-                self.capacity_bytes, shape, required_bytes
+        let bytes = tensor_bytes::<T>(shape)?;
+        if shape.len() != self.shape.len() || bytes > self.capacity_bytes {
+            return Err(Error::invalid_input(format!(
+                "cuVS batch shape {shape:?} exceeds transform slot capacity"
             )));
         }
         for (dst, src) in self.shape.iter_mut().zip(shape) {
             *dst = *src as i64;
         }
+        self.current_bytes = bytes;
         Ok(())
     }
 
-    fn current_len(&self) -> usize {
-        self.shape.iter().map(|dim| *dim as usize).product()
-    }
-
-    fn current_bytes(&self) -> usize {
-        self.current_len() * std::mem::size_of::<T>()
-    }
-
-    pub(crate) fn copy_from_host_async(&mut self, resources: &Resources, src: &[T]) -> Result<()> {
-        let expected_len = self.current_len();
-        if src.len() != expected_len {
-            return Err(Error::io(format!(
-                "device tensor copy expects {expected_len} elements, got {}",
-                src.len()
-            )));
+    pub(crate) fn copy_from_host_async(&mut self, stream: cudaStream_t, src: &[T]) -> Result<()> {
+        if size_of_val(src) != self.current_bytes {
+            return Err(Error::io("cuVS input does not match device tensor shape"));
         }
         check_cuda(
             unsafe {
                 cuvs_sys::cudaMemcpyAsync(
                     self.tensor.dl_tensor.data,
-                    src.as_ptr() as *const _,
-                    self.current_bytes(),
+                    src.as_ptr().cast(),
+                    self.current_bytes,
                     cuvs_sys::cudaMemcpyKind_cudaMemcpyDefault,
-                    resources
-                        .get_cuda_stream()
-                        .map_err(|e| Error::io(e.to_string()))?,
+                    stream,
                 )
             },
             "copy host tensor to device",
         )
     }
 
-    pub(crate) fn copy_to_host_async(&self, resources: &Resources, dst: &mut [T]) -> Result<()> {
-        let expected_len = self.current_len();
-        if dst.len() != expected_len {
-            return Err(Error::io(format!(
-                "device tensor copy expects destination length {expected_len}, got {}",
-                dst.len()
-            )));
+    pub(crate) fn copy_to_host_async(&self, stream: cudaStream_t, dst: &mut [T]) -> Result<()> {
+        if size_of_val(dst) != self.current_bytes {
+            return Err(Error::io("cuVS output does not match device tensor shape"));
         }
         check_cuda(
             unsafe {
                 cuvs_sys::cudaMemcpyAsync(
-                    dst.as_mut_ptr() as *mut _,
+                    dst.as_mut_ptr().cast(),
                     self.tensor.dl_tensor.data,
-                    self.current_bytes(),
+                    self.current_bytes,
                     cuvs_sys::cudaMemcpyKind_cudaMemcpyDefault,
-                    resources
-                        .get_cuda_stream()
-                        .map_err(|e| Error::io(e.to_string()))?,
+                    stream,
                 )
             },
             "copy device tensor to host",
@@ -278,87 +298,96 @@ impl<T: DlElement> DeviceTensor<T> {
 
 impl<T: DlElement> Drop for DeviceTensor<T> {
     fn drop(&mut self) {
-        if !self.tensor.dl_tensor.data.is_null() {
-            let _ = unsafe {
-                cuvs_sys::cuvsRMMFree(
-                    self.resources,
-                    self.tensor.dl_tensor.data,
-                    self.capacity_bytes,
-                )
-            };
-        }
+        let _ = unsafe {
+            cuvs_sys::cuvsRMMFree(
+                self.resources,
+                self.tensor.dl_tensor.data,
+                self.capacity_bytes,
+            )
+        };
     }
 }
 
 pub(crate) struct PinnedHostBuffer<T> {
     ptr: *mut T,
     len: usize,
-    _marker: PhantomData<T>,
 }
 
-impl<T: Copy> PinnedHostBuffer<T> {
+impl<T: DlElement> PinnedHostBuffer<T> {
     pub(crate) fn try_new(len: usize) -> Result<Self> {
-        let bytes = len
-            .checked_mul(std::mem::size_of::<T>())
-            .ok_or_else(|| Error::io("pinned host allocation size overflow"))?;
+        let bytes = tensor_bytes::<T>(&[len])?;
         let mut raw = ptr::null_mut();
         check_cuda(
             unsafe { cudaMallocHost(&mut raw, bytes) },
             "allocate pinned host buffer",
         )?;
-        Ok(Self {
-            ptr: raw.cast::<T>(),
-            len,
-            _marker: PhantomData,
-        })
+        let ptr = raw.cast::<T>();
+        // Initialize the allocation before creating typed slices.
+        for offset in 0..len {
+            unsafe { ptr.add(offset).write(T::default()) };
+        }
+        Ok(Self { ptr, len })
     }
 
-    pub(crate) fn as_slice(&self) -> &[T] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    fn check_len(&self, len: usize) -> Result<()> {
+        if len <= self.len {
+            Ok(())
+        } else {
+            Err(Error::io("cuVS output exceeds pinned host buffer capacity"))
+        }
     }
 
     pub(crate) fn prefix(&self, len: usize) -> Result<&[T]> {
-        if len > self.len {
-            return Err(Error::io(format!(
-                "pinned host buffer length {} is smaller than requested prefix {}",
-                self.len, len
-            )));
-        }
-        Ok(&self.as_slice()[..len])
+        self.check_len(len)?;
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr, len) })
     }
 
     pub(crate) fn prefix_mut(&mut self, len: usize) -> Result<&mut [T]> {
-        if len > self.len {
-            return Err(Error::io(format!(
-                "pinned host buffer length {} is smaller than requested prefix {}",
-                self.len, len
-            )));
-        }
-        Ok(&mut self.as_mut_slice()[..len])
-    }
-
-    pub(crate) fn copy_from_slice(&mut self, src: &[T]) -> Result<()> {
-        if src.len() > self.len {
-            return Err(Error::io(format!(
-                "pinned host buffer length {} is smaller than source length {}",
-                self.len,
-                src.len()
-            )));
-        }
-        self.prefix_mut(src.len())?.copy_from_slice(src);
-        Ok(())
+        self.check_len(len)?;
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, len) })
     }
 }
 
 impl<T> Drop for PinnedHostBuffer<T> {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            let _ = unsafe { cudaFreeHost(self.ptr.cast::<c_void>()) };
-        }
+        let _ = unsafe { cudaFreeHost(self.ptr.cast()) };
+    }
+}
+
+pub(crate) struct CudaStream {
+    raw: cudaStream_t,
+    device: i32,
+}
+
+impl CudaStream {
+    pub(crate) fn try_new(device: i32) -> Result<Self> {
+        const CUDA_STREAM_NON_BLOCKING: u32 = 1;
+        let mut raw = ptr::null_mut();
+        check_cuda(
+            unsafe { cudaStreamCreateWithFlags(&mut raw, CUDA_STREAM_NON_BLOCKING) },
+            "create CUDA stream",
+        )?;
+        Ok(Self { raw, device })
+    }
+
+    pub(crate) fn raw(&self) -> cudaStream_t {
+        self.raw
+    }
+    pub(crate) fn device(&self) -> i32 {
+        self.device
+    }
+
+    pub(crate) fn synchronize(&self) -> Result<()> {
+        check_cuda(
+            unsafe { cudaStreamSynchronize(self.raw) },
+            "synchronize CUDA stream",
+        )
+    }
+}
+
+impl Drop for CudaStream {
+    fn drop(&mut self) {
+        let _ = unsafe { cudaStreamDestroy(self.raw) };
     }
 }
 
@@ -368,15 +397,26 @@ pub(crate) struct CudaEvent {
 
 impl CudaEvent {
     pub(crate) fn try_new() -> Result<Self> {
+        const CUDA_EVENT_DISABLE_TIMING: u32 = 2;
         let mut raw = ptr::null_mut();
-        check_cuda(unsafe { cudaEventCreate(&mut raw) }, "create CUDA event")?;
+        check_cuda(
+            unsafe { cudaEventCreateWithFlags(&mut raw, CUDA_EVENT_DISABLE_TIMING) },
+            "create CUDA event",
+        )?;
         Ok(Self { raw })
     }
 
-    pub(crate) fn record(&self, stream: cuvs_sys::cudaStream_t) -> Result<()> {
+    pub(crate) fn record(&self, stream: cudaStream_t) -> Result<()> {
         check_cuda(
             unsafe { cudaEventRecord(self.raw, stream) },
             "record CUDA event",
+        )
+    }
+
+    pub(crate) fn make_stream_wait(&self, stream: cudaStream_t) -> Result<()> {
+        check_cuda(
+            unsafe { cudaStreamWaitEvent(stream, self.raw, 0) },
+            "order CUDA streams",
         )
     }
 
@@ -390,9 +430,7 @@ impl CudaEvent {
 
 impl Drop for CudaEvent {
     fn drop(&mut self) {
-        if !self.raw.is_null() {
-            let _ = unsafe { cudaEventDestroy(self.raw) };
-        }
+        let _ = unsafe { cudaEventDestroy(self.raw) };
     }
 }
 
@@ -400,22 +438,18 @@ pub(crate) fn check_cuvs(status: cuvs_sys::cuvsError_t, context: &str) -> Result
     if status == cuvs_sys::cuvsError_t::CUVS_SUCCESS {
         return Ok(());
     }
-
     let message = unsafe {
         let text = cuvs_sys::cuvsGetLastErrorText();
         if text.is_null() {
             format!("{status:?}")
         } else {
-            format!(
-                "{status:?}: {}",
-                CStr::from_ptr(text).to_string_lossy().into_owned()
-            )
+            format!("{status:?}: {}", CStr::from_ptr(text).to_string_lossy())
         }
     };
     Err(Error::io(format!("cuVS failed to {context}: {message}")))
 }
 
-pub(crate) fn check_cuda(status: cuvs_sys::cudaError_t, context: &str) -> Result<()> {
+fn check_cuda(status: cudaError_t, context: &str) -> Result<()> {
     if status == cuvs_sys::cudaError::cudaSuccess {
         Ok(())
     } else {
@@ -423,7 +457,71 @@ pub(crate) fn check_cuda(status: cuvs_sys::cudaError_t, context: &str) -> Result
     }
 }
 
-pub(crate) fn cuvs_distance_type(metric_type: DistanceType) -> Result<cuvs_sys::cuvsDistanceType> {
+fn parse_pool_config(config: &str) -> std::result::Result<(i32, i32), String> {
+    let (initial, max) = config.split_once(',').unwrap_or((config, config));
+    let parse = |value: &str| {
+        value
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .filter(|p| (0..=100).contains(p))
+    };
+    match (parse(initial), parse(max)) {
+        (Some(initial), Some(max)) if max > 0 && initial <= max => Ok((initial, max)),
+        _ => Err(format!(
+            "invalid LANCE_CUVS_RMM_POOL '{config}': expected a percentage or initial,max percentages with 0 <= initial <= max <= 100 and max > 0"
+        )),
+    }
+}
+
+pub(crate) fn enable_rmm_pool_from_env(device: i32) -> Result<()> {
+    static CONFIG: OnceLock<Option<std::result::Result<(i32, i32), String>>> = OnceLock::new();
+    static DEVICES: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    let Some(config) = CONFIG.get_or_init(|| {
+        std::env::var("LANCE_CUVS_RMM_POOL")
+            .ok()
+            .map(|value| parse_pool_config(&value))
+    }) else {
+        return Ok(());
+    };
+    let (initial, max) = *config
+        .as_ref()
+        .map_err(|message| Error::invalid_input(message.clone()))?;
+    let mut devices = DEVICES
+        .lock()
+        .map_err(|_| Error::io("cuVS RMM initialization lock poisoned"))?;
+    if devices.contains(&device) {
+        return Ok(());
+    }
+    let (ready, result) = mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name(format!("cuvs-rmm-device-{device}"))
+        .spawn(move || {
+            let configured = DeviceGuard::select(device).and_then(|_device| {
+                check_cuvs(
+                    unsafe { cuvs_sys::cuvsRMMPoolMemoryResourceEnable(initial, max, false) },
+                    "enable RMM pool memory resource",
+                )
+            });
+            let enabled = configured.is_ok();
+            let _ = ready.send(configured);
+            // cuVS installs the pool per device but owns it in thread-local storage.
+            // Keep its owner alive even if the thread that requested training exits.
+            if enabled {
+                loop {
+                    std::thread::park();
+                }
+            }
+        })
+        .map_err(|error| Error::io(format!("could not start cuVS RMM pool thread: {error}")))?;
+    result
+        .recv()
+        .map_err(|error| Error::io(format!("cuVS RMM pool initialization failed: {error}")))??;
+    devices.push(device);
+    Ok(())
+}
+
+fn cuvs_distance_type(metric_type: DistanceType) -> Result<cuvs_sys::cuvsDistanceType> {
     match metric_type {
         DistanceType::L2 => Ok(cuvs_sys::cuvsDistanceType::L2Expanded),
         DistanceType::Cosine => Ok(cuvs_sys::cuvsDistanceType::CosineExpanded),
@@ -442,12 +540,12 @@ pub(crate) fn create_index_params(
     max_iters: usize,
     num_bits: usize,
 ) -> Result<cuvs_sys::cuvsIvfPqIndexParams_t> {
+    let metric = cuvs_distance_type(metric_type)?;
     let mut params = ptr::null_mut();
     check_cuvs(
         unsafe { cuvs_sys::cuvsIvfPqIndexParamsCreate(&mut params) },
         "allocate IVF_PQ index params",
     )?;
-    let metric = cuvs_distance_type(metric_type)?;
     unsafe {
         (*params).metric = metric;
         (*params).metric_arg = 0.0;
@@ -468,155 +566,142 @@ pub(crate) fn create_index_params(
 }
 
 pub(crate) fn destroy_index_params(params: cuvs_sys::cuvsIvfPqIndexParams_t) {
-    if !params.is_null() {
-        let _ = unsafe { cuvs_sys::cuvsIvfPqIndexParamsDestroy(params) };
-    }
+    let _ = unsafe { cuvs_sys::cuvsIvfPqIndexParamsDestroy(params) };
 }
 
 pub(crate) fn make_tensor_view() -> HostTensorView {
-    let shape = Vec::new();
-    let tensor = cuvs_sys::DLManagedTensor {
-        dl_tensor: cuvs_sys::DLTensor {
-            data: ptr::null_mut(),
-            device: cuvs_sys::DLDevice {
-                device_type: cuvs_sys::DLDeviceType::kDLCPU,
-                device_id: 0,
-            },
-            ndim: 0,
-            dtype: <f32 as DlElement>::dl_dtype(),
-            shape: shape.as_ptr() as *mut i64,
-            strides: ptr::null_mut(),
-            byte_offset: 0,
-        },
-        manager_ctx: ptr::null_mut(),
-        deleter: None,
-    };
-    HostTensorView { shape, tensor }
+    HostTensorView::try_new::<f32>(&[], ptr::null_mut())
 }
 
-pub(crate) fn tensor_shape(tensor: &cuvs_sys::DLManagedTensor) -> Vec<usize> {
-    let dl_tensor = &tensor.dl_tensor;
-    (0..dl_tensor.ndim)
-        .map(|idx| unsafe { *dl_tensor.shape.add(idx as usize) as usize })
-        .collect()
-}
-
-pub(crate) fn tensor_num_bytes(tensor: &cuvs_sys::DLManagedTensor) -> usize {
-    let shape = tensor_shape(tensor);
-    let numel = shape.into_iter().product::<usize>();
-    numel * ((tensor.dl_tensor.dtype.bits as usize) / 8)
+fn tensor_shape<const D: usize>(tensor: &cuvs_sys::DLTensor) -> Result<[usize; D]> {
+    if tensor.ndim != D as i32 {
+        return Err(Error::io(format!(
+            "expected a {D}D cuVS tensor, got {} dimensions",
+            tensor.ndim
+        )));
+    }
+    Ok(std::array::from_fn(|axis| unsafe {
+        *tensor.shape.add(axis) as usize
+    }))
 }
 
 pub(crate) fn copy_tensor_to_host_f32_2d(
     resources: &Resources,
     tensor: &cuvs_sys::DLManagedTensor,
-) -> Result<Array2<f32>> {
-    let shape = tensor_shape(tensor);
-    if shape.len() != 2 {
-        return Err(Error::io(format!(
-            "expected 2D tensor, got shape {shape:?}"
-        )));
-    }
-    let mut array = Array2::<f32>::zeros((shape[0], shape[1]));
+) -> Result<(Vec<f32>, [usize; 2])> {
+    let tensor = &tensor.dl_tensor;
+    let [rows, cols] = tensor_shape(tensor)?;
+    // cuVS returns a view into centers whose underlying rows may be padded.
+    let row_stride = if tensor.strides.is_null() {
+        cols
+    } else {
+        let row_stride = unsafe { *tensor.strides };
+        let col_stride = unsafe { *tensor.strides.add(1) };
+        if row_stride < cols as i64 || col_stride != 1 {
+            return Err(Error::not_supported(format!(
+                "unsupported cuVS center strides: {row_stride}, {col_stride}"
+            )));
+        }
+        row_stride as usize
+    };
+    let mut values = vec![0.0f32; rows * cols];
+    let stream = resources
+        .get_cuda_stream()
+        .map_err(|e| Error::io(e.to_string()))?;
+    let data = unsafe { tensor.data.cast::<u8>().add(tensor.byte_offset as usize) };
+    let row_bytes = cols * size_of::<f32>();
     check_cuda(
         unsafe {
-            cuvs_sys::cudaMemcpyAsync(
-                array.as_mut_ptr() as *mut _,
-                tensor.dl_tensor.data,
-                tensor_num_bytes(tensor),
+            cudaMemcpy2DAsync(
+                values.as_mut_ptr().cast(),
+                row_bytes,
+                data.cast(),
+                row_stride * size_of::<f32>(),
+                row_bytes,
+                rows,
                 cuvs_sys::cudaMemcpyKind_cudaMemcpyDefault,
-                resources
-                    .get_cuda_stream()
-                    .map_err(|e| Error::io(e.to_string()))?,
+                stream,
             )
         },
-        "copy tensor to host",
+        "copy cuVS centers to host",
     )?;
     resources
         .sync_stream()
         .map_err(|e| Error::io(e.to_string()))?;
-    Ok(array)
+    Ok((values, [rows, cols]))
 }
 
 pub(crate) fn copy_tensor_to_host_f32_3d(
     resources: &Resources,
     tensor: &cuvs_sys::DLManagedTensor,
 ) -> Result<(Vec<f32>, [usize; 3])> {
-    let shape = tensor_shape(tensor);
-    if shape.len() != 3 {
-        return Err(Error::io(format!(
-            "expected 3D tensor, got shape {shape:?}"
-        )));
+    let tensor = &tensor.dl_tensor;
+    let shape: [usize; 3] = tensor_shape(tensor)?;
+    if !tensor.strides.is_null() {
+        let strides = unsafe { std::slice::from_raw_parts(tensor.strides, shape.len()) };
+        if strides != [(shape[1] * shape[2]) as i64, shape[2] as i64, 1] {
+            return Err(Error::not_supported(format!(
+                "unsupported cuVS PQ center strides: {strides:?}"
+            )));
+        }
     }
     let mut values = vec![0.0f32; shape.iter().product()];
+    let stream = resources
+        .get_cuda_stream()
+        .map_err(|e| Error::io(e.to_string()))?;
+    let data = unsafe { tensor.data.cast::<u8>().add(tensor.byte_offset as usize) };
     check_cuda(
         unsafe {
             cuvs_sys::cudaMemcpyAsync(
-                values.as_mut_ptr() as *mut _,
-                tensor.dl_tensor.data,
-                tensor_num_bytes(tensor),
+                values.as_mut_ptr().cast(),
+                data.cast(),
+                size_of_val(values.as_slice()),
                 cuvs_sys::cudaMemcpyKind_cudaMemcpyDefault,
-                resources
-                    .get_cuda_stream()
-                    .map_err(|e| Error::io(e.to_string()))?,
+                stream,
             )
         },
-        "copy tensor to host",
+        "copy cuVS PQ centers to host",
     )?;
     resources
         .sync_stream()
         .map_err(|e| Error::io(e.to_string()))?;
-    Ok((values, [shape[0], shape[1], shape[2]]))
+    Ok((values, shape))
 }
 
-pub(crate) fn matrix_from_vectors<'a>(vectors: &'a FixedSizeListArray) -> Result<MatrixBuffer<'a>> {
-    let dim = vectors.value_length() as usize;
+pub(crate) fn matrix_from_vectors(vectors: &FixedSizeListArray) -> Result<Cow<'_, [f32]>> {
+    let values = vectors.values();
     match vectors.value_type() {
-        DataType::Float32 => {
-            let values = vectors.values().as_primitive::<Float32Type>();
-            let values: &[f32] = values.values().as_ref();
-            Ok(MatrixBuffer::Borrowed {
-                values,
-                rows: vectors.len(),
-                cols: dim,
-            })
-        }
-        DataType::Float16 => {
-            let values = vectors.values().as_primitive::<Float16Type>();
-            let data = values
+        DataType::Float32 => Ok(Cow::Borrowed(values.as_primitive::<Float32Type>().values())),
+        DataType::Float16 => Ok(Cow::Owned(
+            values
+                .as_primitive::<Float16Type>()
                 .values()
                 .iter()
                 .map(|value| value.to_f32())
-                .collect::<Vec<_>>();
-            Ok(MatrixBuffer::Owned(
-                Array2::from_shape_vec((vectors.len(), dim), data).map_err(|error| {
-                    Error::io(format!("failed to create float16 matrix copy: {error}"))
-                })?,
-            ))
-        }
-        DataType::Float64 => {
-            let values = vectors.values().as_primitive::<Float64Type>();
-            let data = values
+                .collect(),
+        )),
+        DataType::Float64 => Ok(Cow::Owned(
+            values
+                .as_primitive::<Float64Type>()
                 .values()
                 .iter()
                 .map(|value| *value as f32)
-                .collect::<Vec<_>>();
-            Ok(MatrixBuffer::Owned(
-                Array2::from_shape_vec((vectors.len(), dim), data).map_err(|error| {
-                    Error::io(format!("failed to create float64 matrix copy: {error}"))
-                })?,
-            ))
-        }
+                .collect(),
+        )),
         other => Err(Error::not_supported(format!(
             "cuVS IVF_PQ currently supports float16/float32/float64 vectors, got {other}"
         ))),
     }
 }
 
-pub(crate) fn ivf_centroids_from_host(array: Array2<f32>) -> Result<FixedSizeListArray> {
-    let dim = array.ncols() as i32;
-    let values = arrow_array::Float32Array::from_iter_values(array);
-    Ok(FixedSizeListArray::try_new_from_values(values, dim)?)
+pub(crate) fn ivf_centroids_from_host(
+    values: Vec<f32>,
+    shape: [usize; 2],
+) -> Result<FixedSizeListArray> {
+    Ok(FixedSizeListArray::try_new_from_values(
+        Float32Array::from(values),
+        shape[1] as i32,
+    )?)
 }
 
 pub(crate) fn pq_codebook_from_host(
@@ -634,19 +719,17 @@ pub(crate) fn pq_codebook_from_host(
             "cuVS returned incompatible PQ codebook shape: expected {expected:?}, got {shape:?}"
         )));
     }
-
+    // Lance expects a contiguous vector for each (subspace, code) pair.
     let mut flattened = Vec::with_capacity(values.len());
-    for subspace in 0..num_sub_vectors {
-        for centroid in 0..pq_book_size {
-            for component in 0..subvector_dim {
-                let source_idx = ((subspace * subvector_dim + component) * pq_book_size) + centroid;
-                flattened.push(values[source_idx]);
+    for subspace in values.chunks_exact(subvector_dim * pq_book_size) {
+        for code in 0..pq_book_size {
+            for component in subspace.chunks_exact(pq_book_size) {
+                flattened.push(component[code]);
             }
         }
     }
-
     Ok(FixedSizeListArray::try_new_from_values(
-        arrow_array::Float32Array::from(flattened),
+        Float32Array::from(flattened),
         subvector_dim as i32,
     )?)
 }

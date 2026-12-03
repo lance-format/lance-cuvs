@@ -18,7 +18,7 @@ It does **not** create or register a Lance index on your behalf.
 - CUDA 12 runtime available on the machine
 - cuVS runtime `libcuvs-cu12==26.2.0`
 - A matching backend package: `pylance-cuvs-cu12`
-- A Lance build at commit `6112a34bfe38618f07c099217dc3d89fd39ca6bb`
+- A Lance build at commit `79ce0f655ecb90201a26c004bb161d98afa82494`
   or a descendant that preserves the same vector-build APIs
 
 ## Installation
@@ -41,9 +41,9 @@ just sync-dev
 just backend-develop
 ```
 
-For Lance-side integration, pin Lance to commit
-`6112a34bfe38618f07c099217dc3d89fd39ca6bb` first, then validate against this
-beta.
+For a Float32 vector column, Lance can call this backend during index creation
+with `LanceDataset.create_index(..., index_type="IVF_PQ", accelerator="cuvs")`.
+Lance pins training and encoding to the dataset snapshot being indexed.
 
 The loader chooses the backend from the installed cuVS runtime package. You can
 override detection when needed:
@@ -106,6 +106,8 @@ print(artifact.files)
 ### `lance_cuvs.train_ivf_pq(...)`
 
 Trains an IVF_PQ model with cuVS and returns `IvfPqTrainingOutput`.
+Pass `dataset_version` to train on a numeric snapshot of the branch selected
+by the dataset URI. The default is the branch tip.
 
 Key fields and methods:
 
@@ -119,7 +121,8 @@ Key fields and methods:
 ### `lance_cuvs.build_ivf_pq_artifact(...)`
 
 Builds a partition-local artifact from a Lance dataset and a previously trained
-model, then returns `IvfPqArtifactOutput`.
+model, then returns `IvfPqArtifactOutput`. Pass the same `dataset_version`
+used for training when building an artifact for a specific snapshot.
 
 Key fields:
 
@@ -202,9 +205,11 @@ Test the published root wheel in a clean environment with:
 just test-loader-wheel
 ```
 
-Test the published wheels on a GPU-capable machine with:
+Test the local wheels on a GPU-capable machine. Build the pinned Lance
+test wheel or set `LANCE_TEST_WHEEL` to an existing wheel for that commit.
 
 ```bash
+just build-lance-test-wheel
 just test-gpu-wheel
 ```
 
@@ -238,11 +243,17 @@ Run cargo check with the Python bindings enabled:
 just rust-check
 ```
 
-Run the release-style GPU smoke end to end with:
+Run the wheel smoke tests end to end with:
 
 ```bash
 just gpu-smoke
 ```
+
+To opt into a cuVS RMM memory pool, set `LANCE_CUVS_RMM_POOL` before the
+first training call to a percentage of free device memory or an
+`initial,max` pair, such as `10,60`. cuVS applies the pool to the CUDA
+device for the lifetime of the process. Set `LANCE_LOG` to configure
+backend logging.
 
 ## Repository Layout
 
