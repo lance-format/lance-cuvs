@@ -5756,7 +5756,6 @@ dependencies = [
  "lance-core",
  "lance-index",
  "lance-linalg",
- "libc",
  "log",
  "pyo3",
  "send_wrapper",

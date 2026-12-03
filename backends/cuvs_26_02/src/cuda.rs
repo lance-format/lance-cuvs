@@ -24,8 +24,6 @@ unsafe extern "C" {
     fn cudaSetDevice(device: i32) -> cudaError_t;
     fn cudaMallocHost(ptr: *mut *mut c_void, size: usize) -> cudaError_t;
     fn cudaFreeHost(ptr: *mut c_void) -> cudaError_t;
-    fn cudaHostRegister(ptr: *mut c_void, size: usize, flags: u32) -> cudaError_t;
-    fn cudaHostUnregister(ptr: *mut c_void) -> cudaError_t;
     fn cudaMemcpy2DAsync(
         dst: *mut c_void,
         dpitch: usize,
@@ -307,52 +305,6 @@ impl<T: DlElement> Drop for DeviceTensor<T> {
                 self.capacity_bytes,
             )
         };
-    }
-}
-
-pub(crate) struct RegisteredHostBuffer {
-    ptr: *mut c_void,
-}
-
-// SAFETY: The owner keeps the array alive and waits for H2D before unregistering.
-// The address range is process-local and CUDA allows unregistering on another thread.
-unsafe impl Send for RegisteredHostBuffer {}
-
-impl RegisteredHostBuffer {
-    pub(crate) fn try_new<T>(slice: &[T]) -> Result<Self> {
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page_size <= 0 || !(page_size as usize).is_power_of_two() {
-            return Err(Error::io(
-                "could not determine CUDA host registration alignment",
-            ));
-        }
-        let mask = page_size as usize - 1;
-        let start = slice.as_ptr() as usize;
-        let end = start
-            .checked_add(size_of_val(slice))
-            .and_then(|end| end.checked_add(mask))
-            .ok_or_else(|| Error::io("registered host range exceeds address space"))?;
-        let aligned_start = start & !mask;
-        let aligned_end = end & !mask;
-        let ptr = aligned_start as *mut c_void;
-        const CUDA_HOST_REGISTER_PORTABLE: u32 = 1;
-        check_cuda(
-            unsafe {
-                cudaHostRegister(
-                    ptr,
-                    aligned_end - aligned_start,
-                    CUDA_HOST_REGISTER_PORTABLE,
-                )
-            },
-            "register host buffer",
-        )?;
-        Ok(Self { ptr })
-    }
-}
-
-impl Drop for RegisteredHostBuffer {
-    fn drop(&mut self) {
-        let _ = unsafe { cudaHostUnregister(self.ptr) };
     }
 }
 

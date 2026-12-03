@@ -31,7 +31,6 @@ lance-arrow = { git = "https://github.com/lance-format/lance.git", rev = "79ce0f
 lance-core = { git = "https://github.com/lance-format/lance.git", rev = "79ce0f655ecb90201a26c004bb161d98afa82494" }
 lance-index = { git = "https://github.com/lance-format/lance.git", rev = "79ce0f655ecb90201a26c004bb161d98afa82494" }
 lance-linalg = { git = "https://github.com/lance-format/lance.git", rev = "79ce0f655ecb90201a26c004bb161d98afa82494" }
-libc = "0.2"
 log = "0.4"
 pyo3 = { version = "0.29", optional = true, features = [
     "extension-module",

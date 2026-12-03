@@ -3,10 +3,9 @@
 
 use crate::cuda::{
     CudaEvent, CudaStream, CuvsIvfPqIndex, DeviceGuard, DeviceTensor, HostTensorView,
-    PinnedHostBuffer, RegisteredHostBuffer, check_cuvs, copy_tensor_to_host_f32_2d,
-    copy_tensor_to_host_f32_3d, create_index_params, current_device, destroy_index_params,
-    enable_rmm_pool_from_env, ivf_centroids_from_host, make_tensor_view, matrix_from_vectors,
-    pq_codebook_from_host,
+    PinnedHostBuffer, check_cuvs, copy_tensor_to_host_f32_2d, copy_tensor_to_host_f32_3d,
+    create_index_params, current_device, destroy_index_params, enable_rmm_pool_from_env,
+    ivf_centroids_from_host, make_tensor_view, matrix_from_vectors, pq_codebook_from_host,
 };
 use arrow::compute::filter;
 use arrow_array::cast::AsArray;
@@ -450,8 +449,6 @@ pub async fn train_ivf_pq(
 }
 
 struct PreparedBatch {
-    // Unregister the source range before releasing its Arrow or owned storage.
-    registration: Option<RegisteredHostBuffer>,
     vectors: FixedSizeListArray,
     row_ids: ArrayRef,
 }
@@ -485,19 +482,7 @@ impl PreparedBatch {
                 vectors.value_length(),
             )?,
         };
-        let values = vectors.values().as_primitive::<Float32Type>();
-        let registration = match RegisteredHostBuffer::try_new(values.values()) {
-            Ok(registration) => Some(registration),
-            Err(error) => {
-                log::debug!("Using pageable memory for cuVS input: {error}");
-                None
-            }
-        };
-        Ok(Some(Self {
-            registration,
-            vectors,
-            row_ids,
-        }))
+        Ok(Some(Self { vectors, row_ids }))
     }
 }
 
@@ -584,9 +569,10 @@ struct HostSlot {
     device_slot: usize,
     input_ready: CudaEvent,
     output_ready: CudaEvent,
+    input: PinnedHostBuffer<f32>,
     labels: PinnedHostBuffer<u32>,
     codes: PinnedHostBuffer<u8>,
-    input: Option<PreparedBatch>,
+    row_ids: Option<ArrayRef>,
     output_pending: bool,
 }
 
@@ -604,21 +590,30 @@ impl HostSlot {
     ) -> Result<()> {
         let dim = batch.vectors.value_length() as usize;
         device.input.set_shape(&[batch.vectors.len(), dim])?;
-        let values = batch.vectors.values().as_primitive::<Float32Type>();
+        let values = batch
+            .vectors
+            .values()
+            .as_primitive::<Float32Type>()
+            .values();
+        // Arrow slices can share pages. Pinning those ranges independently can
+        // leave a transfer partly registered, which CUDA rejects. Each slot
+        // owns a fully pinned staging buffer through H2D completion.
+        let input = self.input.prefix_mut(values.len())?;
+        input.copy_from_slice(values);
         let result = device
             .input
-            .copy_from_host_async(copy_stream.raw(), values.values())
+            .copy_from_host_async(copy_stream.raw(), input)
             .and_then(|()| self.input_ready.record(copy_stream.raw()));
         if result.is_err() {
             copy_stream.synchronize()?;
         }
         result?;
-        self.input = Some(batch);
+        self.row_ids = Some(batch.row_ids);
         Ok(())
     }
 
     fn transform(&mut self, device: &mut DeviceSlot, trained: &TrainedIvfPqIndex) -> Result<()> {
-        let rows = self.input.as_ref().expect("input was staged").row_ids.len();
+        let rows = self.row_ids.as_ref().expect("input was staged").len();
         let code_width = trained.pq_code_width();
         device.labels.set_shape(&[rows])?;
         device.codes.set_shape(&[rows, code_width])?;
@@ -656,13 +651,7 @@ impl HostSlot {
     fn drain(&mut self, code_width: usize) -> Result<RecordBatch> {
         self.output_ready.synchronize()?;
         self.output_pending = false;
-        let PreparedBatch {
-            registration,
-            vectors,
-            row_ids,
-        } = self.input.take().expect("output was queued");
-        drop(registration);
-        drop(vectors);
+        let row_ids = self.row_ids.take().expect("output was queued");
         let rows = row_ids.len();
         let labels = UInt32Array::from_iter_values(self.labels.prefix(rows)?.iter().copied());
         let codes =
@@ -684,7 +673,7 @@ impl Drop for HostSlot {
     fn drop(&mut self) {
         if self.output_pending {
             let _ = self.output_ready.synchronize();
-        } else if self.input.is_some() {
+        } else if self.row_ids.is_some() {
             let _ = self.input_ready.synchronize();
         }
     }
@@ -706,6 +695,9 @@ async fn transform_batches(
     let mut free = Vec::new();
     let mut staged = None;
     let code_width = trained.pq_code_width();
+    let input_capacity = batch_size
+        .checked_mul(trained.dimension)
+        .ok_or_else(|| Error::invalid_input("cuVS input batch size exceeds usize"))?;
     let code_capacity = batch_size
         .checked_mul(code_width)
         .ok_or_else(|| Error::invalid_input("cuVS PQ batch size exceeds usize"))?;
@@ -735,9 +727,10 @@ async fn transform_batches(
                         device_slot,
                         input_ready: CudaEvent::try_new()?,
                         output_ready: CudaEvent::try_new()?,
+                        input: PinnedHostBuffer::try_new(input_capacity)?,
                         labels: PinnedHostBuffer::try_new(batch_size)?,
                         codes: PinnedHostBuffer::try_new(code_capacity)?,
-                        input: None,
+                        row_ids: None,
                         output_pending: false,
                     });
                 }
