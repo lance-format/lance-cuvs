@@ -7,12 +7,17 @@ use crate::backend::{TrainedIvfPqIndex, assign_ivf_pq_to_artifact, train_ivf_pq}
 use arrow_array::Array;
 use arrow_pyarrow::ToPyArrow;
 use lance::dataset::builder::DatasetBuilder;
+use lance::dataset::{DEFAULT_INDEX_CACHE_SIZE, DEFAULT_METADATA_CACHE_SIZE};
+use lance::io::ObjectStoreRegistry;
+use lance::session::Session;
+use lance_io::object_store::providers::local::FileStoreProvider;
 use lance_linalg::distance::DistanceType;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use send_wrapper::SendWrapper;
 use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::runtime::Runtime;
 
 #[pyclass(
@@ -104,12 +109,58 @@ fn parse_distance_type(metric: &str) -> PyResult<DistanceType> {
     }
 }
 
+/// Rewrite a local dataset URI to Lance's `file+direct://` scheme, so this
+/// backend's dataset reads (the training sample and the artifact scan) use
+/// O_DIRECT and bypass the page cache. Other URIs are returned unchanged. Only
+/// the backend's own dataset handle changes: the artifact it writes, and
+/// Lance's merge that reads it, keep their buffered stores.
+fn direct_io_uri(dataset_uri: &str) -> String {
+    let local_path = if let Some(path) = dataset_uri.strip_prefix("file://") {
+        path.to_string()
+    } else if dataset_uri.starts_with("file+direct://") {
+        return dataset_uri.to_string();
+    } else if dataset_uri.contains("://") {
+        log::warn!("direct_io ignored for non-local dataset {dataset_uri}");
+        return dataset_uri.to_string();
+    } else {
+        match std::fs::canonicalize(dataset_uri) {
+            Ok(path) => path.to_string_lossy().into_owned(),
+            // Let the dataset load report the problem.
+            Err(_) => return dataset_uri.to_string(),
+        }
+    };
+    format!("file+direct://{local_path}")
+}
+
+/// Lance does not register `file+direct` by default, because it bypasses the
+/// page cache, so a dataset opened through that scheme needs a session whose
+/// registry opts in.
+fn direct_io_registry() -> ObjectStoreRegistry {
+    let registry = ObjectStoreRegistry::default();
+    registry.insert("file+direct", Arc::new(FileStoreProvider));
+    registry
+}
+
 async fn load_dataset(
     uri: &str,
     version: Option<u64>,
     storage_options: Option<HashMap<String, String>>,
+    direct_io: bool,
 ) -> lance::Result<lance::Dataset> {
-    let mut builder = DatasetBuilder::from_uri(uri);
+    let mut builder = if direct_io {
+        let direct = direct_io_uri(uri);
+        if direct != uri {
+            log::info!("dataset reads use O_DIRECT via {direct}");
+        }
+        let session = Session::new(
+            DEFAULT_INDEX_CACHE_SIZE,
+            DEFAULT_METADATA_CACHE_SIZE,
+            Arc::new(direct_io_registry()),
+        );
+        DatasetBuilder::from_uri(direct).with_session(Arc::new(session))
+    } else {
+        DatasetBuilder::from_uri(uri)
+    };
     if let Some(version) = version {
         builder = builder.with_version(version);
     }
@@ -138,6 +189,7 @@ fn runtime() -> lance::Result<Runtime> {
         num_bits = 8,
         filter_nan = true,
         storage_options = None,
+        direct_io = false,
     )
 )]
 #[pyo3(name = "train_ivf_pq")]
@@ -156,6 +208,7 @@ fn train_ivf_pq_py(
     num_bits: usize,
     filter_nan: bool,
     storage_options: Option<HashMap<String, String>>,
+    direct_io: bool,
 ) -> PyResult<Py<PyTrainedIvfPqIndex>> {
     let metric_type = parse_distance_type(metric_type)?;
     // PyO3 uses Send to approximate Ungil on stable Rust. The wrapper only
@@ -163,7 +216,8 @@ fn train_ivf_pq_py(
     let trained = py
         .detach(move || {
             runtime()?.block_on(async {
-                let dataset = load_dataset(&dataset_uri, dataset_version, storage_options).await?;
+                let dataset =
+                    load_dataset(&dataset_uri, dataset_version, storage_options, direct_io).await?;
                 train_ivf_pq(
                     &dataset,
                     &column,
@@ -201,6 +255,7 @@ fn train_ivf_pq_py(
         batch_size = 1024 * 128,
         filter_nan = true,
         storage_options = None,
+        direct_io = false,
     )
 )]
 /// Encode a dataset into a partition-local IVF_PQ artifact.
@@ -215,6 +270,7 @@ fn build_ivf_pq_artifact<'py>(
     batch_size: usize,
     filter_nan: bool,
     storage_options: Option<HashMap<String, String>>,
+    direct_io: bool,
 ) -> PyResult<Py<PyPartitionArtifactBuildOutput>> {
     // Keep the PyRef attached here. Only lend the native model to the
     // detached closure, which runs synchronously on the calling thread.
@@ -223,8 +279,13 @@ fn build_ivf_pq_artifact<'py>(
     let files = py
         .detach(move || {
             runtime()?.block_on(async {
-                let dataset =
-                    load_dataset(&dataset_uri, dataset_version, storage_options.clone()).await?;
+                let dataset = load_dataset(
+                    &dataset_uri,
+                    dataset_version,
+                    storage_options.clone(),
+                    direct_io,
+                )
+                .await?;
                 assign_ivf_pq_to_artifact(
                     &dataset,
                     &column,
@@ -257,4 +318,37 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(train_ivf_pq_py, m)?)?;
     m.add_function(wrap_pyfunction!(build_ivf_pq_artifact, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_io_registry_provides_file_direct() {
+        assert!(
+            ObjectStoreRegistry::default()
+                .get_provider("file+direct")
+                .is_none()
+        );
+        assert!(direct_io_registry().get_provider("file+direct").is_some());
+    }
+
+    #[test]
+    fn direct_io_uri_rewrites_local_paths() {
+        assert_eq!(direct_io_uri("file:///data/ds"), "file+direct:///data/ds");
+        let dir = std::env::temp_dir();
+        let rewritten = direct_io_uri(dir.to_str().unwrap());
+        assert!(rewritten.starts_with("file+direct:///"));
+    }
+
+    #[test]
+    fn direct_io_uri_leaves_other_uris_alone() {
+        assert_eq!(direct_io_uri("s3://bucket/ds"), "s3://bucket/ds");
+        assert_eq!(
+            direct_io_uri("file+direct:///data/ds"),
+            "file+direct:///data/ds"
+        );
+        assert_eq!(direct_io_uri("/no/such/path"), "/no/such/path");
+    }
 }

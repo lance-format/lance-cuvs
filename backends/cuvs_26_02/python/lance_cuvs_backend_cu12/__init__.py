@@ -37,6 +37,7 @@ def train_ivf_pq(
     num_bits: int = 8,
     filter_nan: bool = True,
     storage_options: dict[str, str] | None = None,
+    direct_io: bool = False,
 ) -> IvfPqTrainingOutput:
     """Train an IVF_PQ model with cuVS.
 
@@ -65,6 +66,9 @@ def train_ivf_pq(
         Whether to drop null or non-finite vectors before training.
     storage_options:
         Options for opening the dataset storage.
+    direct_io:
+        Read the dataset with O_DIRECT (``file+direct://``), bypassing the
+        page cache. Applies to local datasets only.
 
     Returns
     -------
@@ -84,6 +88,7 @@ def train_ivf_pq(
         num_bits=num_bits,
         filter_nan=filter_nan,
         storage_options=storage_options,
+        direct_io=direct_io,
     )
 
 
@@ -97,6 +102,7 @@ def build_ivf_pq_artifact(
     batch_size: int = 1024 * 128,
     filter_nan: bool = True,
     storage_options: dict[str, str] | None = None,
+    direct_io: bool = False,
 ) -> IvfPqArtifactOutput:
     """Encode a dataset into a partition-local IVF_PQ artifact.
 
@@ -120,6 +126,9 @@ def build_ivf_pq_artifact(
         Whether to drop null or non-finite vectors during artifact build.
     storage_options:
         Options for the dataset and artifact storage.
+    direct_io:
+        Read the dataset with O_DIRECT (``file+direct://``), bypassing the
+        page cache. Applies to the dataset only, not the artifact.
 
     Returns
     -------
@@ -139,6 +148,7 @@ def build_ivf_pq_artifact(
         batch_size=batch_size,
         filter_nan=filter_nan,
         storage_options=storage_options,
+        direct_io=direct_io,
     )
 
 

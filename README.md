@@ -18,7 +18,7 @@ It does **not** create or register a Lance index on your behalf.
 - CUDA 12 runtime available on the machine
 - cuVS runtime `libcuvs-cu12==26.2.0`
 - A matching backend package: `pylance-cuvs-cu12`
-- A Lance build at commit `79ce0f655ecb90201a26c004bb161d98afa82494`
+- A Lance build at commit `39b4a3f9f8d5f44f2172bee1180a280944475eb1`
   or a descendant that preserves the same vector-build APIs
 
 ## Installation
@@ -254,6 +254,11 @@ first training call to a percentage of free device memory or an
 `initial,max` pair, such as `10,60`. cuVS applies the pool to the CUDA
 device for the lifetime of the process. Set `LANCE_LOG` to configure
 backend logging.
+
+To read the dataset with O_DIRECT (Lance's `file+direct://` scheme), pass
+`direct_io=True` to `train_ivf_pq` and `build_ivf_pq_artifact`. It applies to
+local datasets only and affects only this backend's reads, not the artifact it
+writes. It requires a Lance build that includes `file+direct://`.
 
 ## Repository Layout
 
