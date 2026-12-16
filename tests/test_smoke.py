@@ -207,19 +207,19 @@ def test_direct_io_reads_match_buffered_reads(tmp_path: Path) -> None:
         "max_iters": 10,
     }
     # Training with direct I/O exercises the sample read path.
-    lance_cuvs.train_ivf_pq(uri, "vector", direct_io=True, **training_args)
+    direct_uri = f"file+direct://{uri}"
+    lance_cuvs.train_ivf_pq(direct_uri, "vector", **training_args)
     training = lance_cuvs.train_ivf_pq(uri, "vector", **training_args)
 
     results = {}
     for direct_io in (False, True):
         artifact_path = tmp_path / f"artifact_{direct_io}"
         artifact = lance_cuvs.build_ivf_pq_artifact(
-            uri,
+            direct_uri if direct_io else uri,
             "vector",
             training=training,
             artifact_uri=artifact_path,
             batch_size=333,
-            direct_io=direct_io,
         )
         manifest = json.loads((artifact_path / "manifest.json").read_text())
         results[direct_io] = (
@@ -237,7 +237,7 @@ def test_direct_io_reads_match_buffered_reads(tmp_path: Path) -> None:
 
 
 @pytest.mark.gpu
-def test_direct_io_is_only_used_when_requested(tmp_path: Path) -> None:
+def test_direct_io_is_only_used_for_file_direct_uris(tmp_path: Path) -> None:
     _require_gpu()
     _require_direct_io(tmp_path)
 
@@ -247,12 +247,12 @@ def test_direct_io_is_only_used_when_requested(tmp_path: Path) -> None:
     script = (
         "import sys, lance_cuvs;"
         "lance_cuvs.train_ivf_pq(sys.argv[1], 'vector', num_partitions=8,"
-        " num_sub_vectors=4, sample_rate=16, max_iters=5{extra})"
+        " num_sub_vectors=4, sample_rate=16, max_iters=5)"
     )
 
-    def run(extra: str) -> str:
+    def run(dataset_uri: str) -> str:
         result = subprocess.run(
-            [sys.executable, "-c", script.format(extra=extra), str(uri)],
+            [sys.executable, "-c", script, dataset_uri],
             capture_output=True,
             check=True,
             env={**os.environ, "LANCE_LOG": "info"},
@@ -261,9 +261,9 @@ def test_direct_io_is_only_used_when_requested(tmp_path: Path) -> None:
         return result.stderr
 
     marker = "O_DIRECT via file+direct://"
-    assert marker not in run("")
-    assert marker not in run(", direct_io=False")
-    assert marker in run(", direct_io=True")
+    assert marker not in run(str(uri))
+    assert marker not in run(f"file://{uri}")
+    assert marker in run(f"file+direct://{uri}")
 
 
 def _call_while_checking_python_progress(native_function, **kwargs):
@@ -407,34 +407,3 @@ def test_lance_create_index_cuvs_branch_recall(tmp_path: Path) -> None:
     )
     assert gpu_recall >= 0.5
     assert cpu_recall >= 0.5
-
-
-@pytest.mark.gpu
-@pytest.mark.parametrize("direct_io", [False, True])
-def test_lance_create_index_cuvs_direct_io(tmp_path: Path, direct_io: bool) -> None:
-    _require_gpu()
-    _require_direct_io(tmp_path)
-
-    vectors = np.random.default_rng(93).standard_normal((ROWS, DIM), dtype=np.float32)
-    uri = tmp_path / "dataset"
-    lance.write_dataset(_vector_table(vectors), uri, max_rows_per_file=ROWS // 4)
-    # Lance reads the flag in create_index, so run it in a subprocess whose log
-    # shows whether the backend opened the dataset with O_DIRECT.
-    script = (
-        "import sys, lance;"
-        "lance.dataset(sys.argv[1]).create_index('vector', index_type='IVF_PQ',"
-        f" metric='L2', num_partitions={NUM_PARTITIONS},"
-        f" num_sub_vectors={NUM_SUB_VECTORS}, sample_rate=16, max_iters=5,"
-        f" accelerator='cuvs', cuvs_direct_io={direct_io})"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", script, str(uri)],
-        capture_output=True,
-        check=True,
-        env={**os.environ, "LANCE_LOG": "info"},
-        text=True,
-    )
-
-    assert ("O_DIRECT via file+direct://" in result.stderr) is direct_io, result.stderr
-    [index] = lance.dataset(uri).describe_indices()
-    assert index.num_rows_indexed == ROWS

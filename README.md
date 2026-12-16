@@ -255,10 +255,11 @@ first training call to a percentage of free device memory or an
 device for the lifetime of the process. Set `LANCE_LOG` to configure
 backend logging.
 
-To read the dataset with O_DIRECT (Lance's `file+direct://` scheme), pass
-`direct_io=True` to `train_ivf_pq` and `build_ivf_pq_artifact`. It applies to
-local datasets only and affects only this backend's reads, not the artifact it
-writes. It requires a Lance build that includes `file+direct://`.
+To read a local dataset with O_DIRECT, pass a `file+direct://` dataset URI (for
+example `file+direct:///data/ds`) to `train_ivf_pq` and `build_ivf_pq_artifact`.
+The backend registers the scheme itself. It affects only this backend's reads,
+not the artifact it writes. It requires a Lance build that includes
+`file+direct://`.
 
 ## Repository Layout
 
