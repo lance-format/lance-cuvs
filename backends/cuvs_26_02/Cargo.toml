@@ -26,12 +26,12 @@ env_logger = { version = "0.11", optional = true }
 futures = "0.3"
 # This crate depends on unreleased Lance vector-build APIs. Keep the Rust-side
 # Lance dependencies pinned until those APIs stabilize.
-lance = { git = "https://github.com/lance-format/lance.git", rev = "39b4a3f9f8d5f44f2172bee1180a280944475eb1" }
-lance-arrow = { git = "https://github.com/lance-format/lance.git", rev = "39b4a3f9f8d5f44f2172bee1180a280944475eb1" }
-lance-core = { git = "https://github.com/lance-format/lance.git", rev = "39b4a3f9f8d5f44f2172bee1180a280944475eb1" }
-lance-index = { git = "https://github.com/lance-format/lance.git", rev = "39b4a3f9f8d5f44f2172bee1180a280944475eb1" }
-lance-io = { git = "https://github.com/lance-format/lance.git", rev = "39b4a3f9f8d5f44f2172bee1180a280944475eb1" }
-lance-linalg = { git = "https://github.com/lance-format/lance.git", rev = "39b4a3f9f8d5f44f2172bee1180a280944475eb1" }
+lance = { git = "https://github.com/lance-format/lance.git", rev = "e5891fc1d2751d156f317b2e060a41a367f78b25" }
+lance-arrow = { git = "https://github.com/lance-format/lance.git", rev = "e5891fc1d2751d156f317b2e060a41a367f78b25" }
+lance-core = { git = "https://github.com/lance-format/lance.git", rev = "e5891fc1d2751d156f317b2e060a41a367f78b25" }
+lance-index = { git = "https://github.com/lance-format/lance.git", rev = "e5891fc1d2751d156f317b2e060a41a367f78b25" }
+lance-io = { git = "https://github.com/lance-format/lance.git", rev = "e5891fc1d2751d156f317b2e060a41a367f78b25" }
+lance-linalg = { git = "https://github.com/lance-format/lance.git", rev = "e5891fc1d2751d156f317b2e060a41a367f78b25" }
 log = "0.4"
 pyo3 = { version = "0.29", optional = true, features = [
     "extension-module",

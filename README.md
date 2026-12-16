@@ -18,7 +18,7 @@ It does **not** create or register a Lance index on your behalf.
 - CUDA 12 runtime available on the machine
 - cuVS runtime `libcuvs-cu12==26.2.0`
 - A matching backend package: `pylance-cuvs-cu12`
-- A Lance build at commit `39b4a3f9f8d5f44f2172bee1180a280944475eb1`
+- A Lance build at commit `e5891fc1d2751d156f317b2e060a41a367f78b25`
   or a descendant that preserves the same vector-build APIs
 
 ## Installation

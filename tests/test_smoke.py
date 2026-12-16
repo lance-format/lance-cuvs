@@ -407,3 +407,34 @@ def test_lance_create_index_cuvs_branch_recall(tmp_path: Path) -> None:
     )
     assert gpu_recall >= 0.5
     assert cpu_recall >= 0.5
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("direct_io", [False, True])
+def test_lance_create_index_cuvs_direct_io(tmp_path: Path, direct_io: bool) -> None:
+    _require_gpu()
+    _require_direct_io(tmp_path)
+
+    vectors = np.random.default_rng(93).standard_normal((ROWS, DIM), dtype=np.float32)
+    uri = tmp_path / "dataset"
+    lance.write_dataset(_vector_table(vectors), uri, max_rows_per_file=ROWS // 4)
+    # Lance reads the flag in create_index, so run it in a subprocess whose log
+    # shows whether the backend opened the dataset with O_DIRECT.
+    script = (
+        "import sys, lance;"
+        "lance.dataset(sys.argv[1]).create_index('vector', index_type='IVF_PQ',"
+        f" metric='L2', num_partitions={NUM_PARTITIONS},"
+        f" num_sub_vectors={NUM_SUB_VECTORS}, sample_rate=16, max_iters=5,"
+        f" accelerator='cuvs', cuvs_direct_io={direct_io})"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(uri)],
+        capture_output=True,
+        check=True,
+        env={**os.environ, "LANCE_LOG": "info"},
+        text=True,
+    )
+
+    assert ("O_DIRECT via file+direct://" in result.stderr) is direct_io, result.stderr
+    [index] = lance.dataset(uri).describe_indices()
+    assert index.num_rows_indexed == ROWS
