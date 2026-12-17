@@ -7,12 +7,17 @@ use crate::backend::{TrainedIvfPqIndex, assign_ivf_pq_to_artifact, train_ivf_pq}
 use arrow_array::Array;
 use arrow_pyarrow::ToPyArrow;
 use lance::dataset::builder::DatasetBuilder;
+use lance::dataset::{DEFAULT_INDEX_CACHE_SIZE, DEFAULT_METADATA_CACHE_SIZE};
+use lance::io::ObjectStoreRegistry;
+use lance::session::Session;
+use lance_io::object_store::providers::local::FileStoreProvider;
 use lance_linalg::distance::DistanceType;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use send_wrapper::SendWrapper;
 use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::runtime::Runtime;
 
 #[pyclass(
@@ -104,12 +109,32 @@ fn parse_distance_type(metric: &str) -> PyResult<DistanceType> {
     }
 }
 
+/// Lance does not register `file+direct` by default, because it bypasses the
+/// page cache, so a dataset opened through that scheme needs a session whose
+/// registry opts in. Registering it changes nothing for other URIs: O_DIRECT
+/// reads happen only when the caller passes a `file+direct://` dataset URI.
+/// Only this backend's dataset handle is affected; the artifact it writes, and
+/// Lance's merge that reads it, keep their buffered stores.
+fn direct_io_registry() -> ObjectStoreRegistry {
+    let registry = ObjectStoreRegistry::default();
+    registry.insert("file+direct", Arc::new(FileStoreProvider));
+    registry
+}
+
 async fn load_dataset(
     uri: &str,
     version: Option<u64>,
     storage_options: Option<HashMap<String, String>>,
 ) -> lance::Result<lance::Dataset> {
-    let mut builder = DatasetBuilder::from_uri(uri);
+    if uri.starts_with("file+direct://") {
+        log::info!("dataset reads use O_DIRECT via {uri}");
+    }
+    let session = Session::new(
+        DEFAULT_INDEX_CACHE_SIZE,
+        DEFAULT_METADATA_CACHE_SIZE,
+        Arc::new(direct_io_registry()),
+    );
+    let mut builder = DatasetBuilder::from_uri(uri).with_session(Arc::new(session));
     if let Some(version) = version {
         builder = builder.with_version(version);
     }
@@ -257,4 +282,19 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(train_ivf_pq_py, m)?)?;
     m.add_function(wrap_pyfunction!(build_ivf_pq_artifact, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_io_registry_provides_file_direct() {
+        assert!(
+            ObjectStoreRegistry::default()
+                .get_provider("file+direct")
+                .is_none()
+        );
+        assert!(direct_io_registry().get_provider("file+direct").is_some());
+    }
 }

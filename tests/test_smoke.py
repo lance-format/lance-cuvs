@@ -171,6 +171,101 @@ def test_backend_reads_a_pinned_branch_version(tmp_path: Path) -> None:
     assert sorted(row_ids) == sorted(expected_ids)
 
 
+def _require_direct_io(path: Path) -> None:
+    """Skip when the filesystem under ``path`` rejects O_DIRECT (e.g. tmpfs)."""
+    probe = path / "direct_io_probe"
+    try:
+        os.close(os.open(probe, os.O_CREAT | os.O_WRONLY | os.O_DIRECT))
+    except OSError as error:
+        pytest.skip(f"filesystem does not support O_DIRECT: {error}")
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+def _artifact_row_ids(artifact_path: Path, files: list[str]) -> list[int]:
+    row_ids = []
+    for filename in files:
+        if filename.endswith(".lance"):
+            reader = LanceFileReader(str(artifact_path / filename), columns=["_rowid"])
+            row_ids.extend(reader.read_all().to_table()["_rowid"].to_pylist())
+    return sorted(row_ids)
+
+
+@pytest.mark.gpu
+def test_direct_io_reads_match_buffered_reads(tmp_path: Path) -> None:
+    _require_gpu()
+    _require_direct_io(tmp_path)
+
+    vectors = np.random.default_rng(91).standard_normal((ROWS, DIM), dtype=np.float32)
+    uri = tmp_path / "dataset"
+    lance.write_dataset(_vector_table(vectors), uri, max_rows_per_file=ROWS // 4)
+
+    training_args = {
+        "num_partitions": NUM_PARTITIONS,
+        "num_sub_vectors": NUM_SUB_VECTORS,
+        "sample_rate": 16,
+        "max_iters": 10,
+    }
+    # Training with direct I/O exercises the sample read path.
+    direct_uri = f"file+direct://{uri}"
+    lance_cuvs.train_ivf_pq(direct_uri, "vector", **training_args)
+    training = lance_cuvs.train_ivf_pq(uri, "vector", **training_args)
+
+    results = {}
+    for direct_io in (False, True):
+        artifact_path = tmp_path / f"artifact_{direct_io}"
+        artifact = lance_cuvs.build_ivf_pq_artifact(
+            direct_uri if direct_io else uri,
+            "vector",
+            training=training,
+            artifact_uri=artifact_path,
+            batch_size=333,
+        )
+        manifest = json.loads((artifact_path / "manifest.json").read_text())
+        results[direct_io] = (
+            _artifact_row_ids(artifact_path, artifact.files),
+            [partition["num_rows"] for partition in manifest["partitions"]],
+        )
+
+    # Row ids are addresses: fragment id in the high 32 bits, row offset below.
+    rows_per_file = ROWS // 4
+    expected = [
+        (row // rows_per_file) << 32 | row % rows_per_file for row in range(ROWS)
+    ]
+    assert results[True][0] == expected
+    assert results[True] == results[False]
+
+
+@pytest.mark.gpu
+def test_direct_io_is_only_used_for_file_direct_uris(tmp_path: Path) -> None:
+    _require_gpu()
+    _require_direct_io(tmp_path)
+
+    vectors = np.random.default_rng(92).standard_normal((ROWS, DIM), dtype=np.float32)
+    uri = tmp_path / "dataset"
+    lance.write_dataset(_vector_table(vectors), uri)
+    script = (
+        "import sys, lance_cuvs;"
+        "lance_cuvs.train_ivf_pq(sys.argv[1], 'vector', num_partitions=8,"
+        " num_sub_vectors=4, sample_rate=16, max_iters=5)"
+    )
+
+    def run(dataset_uri: str) -> str:
+        result = subprocess.run(
+            [sys.executable, "-c", script, dataset_uri],
+            capture_output=True,
+            check=True,
+            env={**os.environ, "LANCE_LOG": "info"},
+            text=True,
+        )
+        return result.stderr
+
+    marker = "O_DIRECT via file+direct://"
+    assert marker not in run(str(uri))
+    assert marker not in run(f"file://{uri}")
+    assert marker in run(f"file+direct://{uri}")
+
+
 def _call_while_checking_python_progress(native_function, **kwargs):
     ready, entered, progressed = Event(), Event(), Event()
 

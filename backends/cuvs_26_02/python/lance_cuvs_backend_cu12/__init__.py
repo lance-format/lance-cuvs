@@ -44,6 +44,8 @@ def train_ivf_pq(
     ----------
     dataset_uri:
         URI or local path of the Lance dataset to read. The URI may select a branch.
+        Use a ``file+direct://`` URI to read a local dataset with O_DIRECT,
+        bypassing the page cache.
     dataset_version:
         Numeric snapshot on the selected branch. Defaults to the branch tip.
     column:
@@ -104,6 +106,8 @@ def build_ivf_pq_artifact(
     ----------
     dataset_uri:
         URI or local path of the Lance dataset to encode. The URI may select a branch.
+        Use a ``file+direct://`` URI to read a local dataset with O_DIRECT,
+        bypassing the page cache.
     dataset_version:
         Numeric snapshot on the selected branch. Defaults to the branch tip.
     column:
