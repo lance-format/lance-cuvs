@@ -261,6 +261,14 @@ The backend registers the scheme itself. It affects only this backend's reads,
 not the artifact it writes. It requires a Lance build that includes
 `file+direct://`.
 
+To stage more rows per bucket before the artifact writer flushes, pass
+`bucket_buffer_rows` to `build_ivf_pq_artifact`. A larger value writes larger
+contiguous ranges per partition, so Lance's merge reads fewer, larger ranges,
+at the cost of staging memory and a longer final flush. The default keeps the
+writer's own buffer size. It requires a Lance build that includes
+`PartitionArtifactBuilder::with_bucket_buffer_rows`. `create_index` forwards it
+as `cuvs_bucket_buffer_rows` once Lance supports that keyword.
+
 ## Repository Layout
 
 - `python/lance_cuvs`

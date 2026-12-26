@@ -25,6 +25,7 @@ use lance_index::vector::{PART_ID_COLUMN, PQ_CODE_COLUMN};
 use lance_linalg::distance::DistanceType;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -94,6 +95,10 @@ pub struct VectorIndexBuildParams {
     pub artifact_uri: String,
     pub batch_size: usize,
     pub filter_nan: bool,
+    /// Rows staged per bucket before the artifact writer flushes. `None` keeps
+    /// the artifact writer's default. Larger values give the merge fewer, larger
+    /// ranges to read, at the cost of staging memory.
+    pub bucket_buffer_rows: Option<NonZeroUsize>,
 }
 
 /// Supported vector index kinds.
@@ -199,6 +204,7 @@ impl VectorBuildBackend for CuvsVectorBuildBackend {
                 params.batch_size,
                 params.filter_nan,
                 None,
+                params.bucket_buffer_rows,
             )
             .await?;
             Ok(VectorIndexBuildOutput::PartitionArtifact(
@@ -796,6 +802,10 @@ async fn append_batches(
 /// Build a partition-local IVF_PQ artifact from a trained model.
 ///
 /// Pass the artifact URI and model arrays to Lance to finalize the index.
+///
+/// `bucket_buffer_rows` sets the rows staged per bucket before the artifact
+/// writer flushes; `None` keeps the writer's default.
+#[allow(clippy::too_many_arguments)]
 pub async fn assign_ivf_pq_to_artifact(
     dataset: &Dataset,
     column: &str,
@@ -804,6 +814,7 @@ pub async fn assign_ivf_pq_to_artifact(
     batch_size: usize,
     filter_nan: bool,
     storage_options: Option<&HashMap<String, String>>,
+    bucket_buffer_rows: Option<NonZeroUsize>,
 ) -> Result<Vec<String>> {
     if batch_size == 0 {
         return Err(Error::invalid_input(
@@ -818,13 +829,16 @@ pub async fn assign_ivf_pq_to_artifact(
         )));
     }
     let code_width = trained.pq_code_width();
-    let artifact = PartitionArtifactBuilder::try_new(
+    let mut artifact = PartitionArtifactBuilder::try_new(
         artifact_uri,
         trained.num_partitions,
         code_width,
         storage_options,
     )
     .await?;
+    if let Some(rows) = bucket_buffer_rows {
+        artifact = artifact.with_bucket_buffer_rows(rows)?;
+    }
     let (prepared_tx, prepared_rx) = mpsc::channel(available_workers(4));
     let (output_tx, output_rx) = mpsc::channel(TRANSFORM_SLOTS);
     let (recycle_tx, recycle_rx) = mpsc::channel(TRANSFORM_SLOTS);

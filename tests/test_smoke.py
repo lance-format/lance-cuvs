@@ -237,6 +237,54 @@ def test_direct_io_reads_match_buffered_reads(tmp_path: Path) -> None:
 
 
 @pytest.mark.gpu
+def test_bucket_buffer_rows_changes_layout_not_contents(tmp_path: Path) -> None:
+    _require_gpu()
+
+    vectors = np.random.default_rng(93).standard_normal((ROWS, DIM), dtype=np.float32)
+    uri = tmp_path / "dataset"
+    lance.write_dataset(_vector_table(vectors), uri)
+    training = lance_cuvs.train_ivf_pq(
+        uri,
+        "vector",
+        num_partitions=NUM_PARTITIONS,
+        num_sub_vectors=NUM_SUB_VECTORS,
+        sample_rate=16,
+        max_iters=10,
+    )
+
+    results = {}
+    for rows in (None, 64, 1 << 20):
+        artifact_path = tmp_path / f"artifact_{rows}"
+        artifact = lance_cuvs.build_ivf_pq_artifact(
+            uri,
+            "vector",
+            training=training,
+            artifact_uri=artifact_path,
+            batch_size=333,
+            bucket_buffer_rows=rows,
+        )
+        manifest = json.loads((artifact_path / "manifest.json").read_text())
+        results[rows] = (
+            _artifact_row_ids(artifact_path, artifact.files),
+            [partition["num_rows"] for partition in manifest["partitions"]],
+        )
+
+    # A smaller or larger staging buffer changes how rows are laid out in the
+    # bucket files, not which rows land in which partition.
+    assert results[64] == results[None]
+    assert results[1 << 20] == results[None]
+
+    with pytest.raises(ValueError, match="bucket_buffer_rows must be positive"):
+        lance_cuvs.build_ivf_pq_artifact(
+            uri,
+            "vector",
+            training=training,
+            artifact_uri=tmp_path / "artifact_zero",
+            bucket_buffer_rows=0,
+        )
+
+
+@pytest.mark.gpu
 def test_direct_io_is_only_used_for_file_direct_uris(tmp_path: Path) -> None:
     _require_gpu()
     _require_direct_io(tmp_path)

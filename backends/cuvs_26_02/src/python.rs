@@ -17,6 +17,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use send_wrapper::SendWrapper;
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
@@ -226,6 +227,7 @@ fn train_ivf_pq_py(
         batch_size = 1024 * 128,
         filter_nan = true,
         storage_options = None,
+        bucket_buffer_rows = None,
     )
 )]
 /// Encode a dataset into a partition-local IVF_PQ artifact.
@@ -240,7 +242,14 @@ fn build_ivf_pq_artifact<'py>(
     batch_size: usize,
     filter_nan: bool,
     storage_options: Option<HashMap<String, String>>,
+    bucket_buffer_rows: Option<usize>,
 ) -> PyResult<Py<PyPartitionArtifactBuildOutput>> {
+    let bucket_buffer_rows = bucket_buffer_rows
+        .map(|rows| {
+            NonZeroUsize::new(rows)
+                .ok_or_else(|| PyValueError::new_err("bucket_buffer_rows must be positive"))
+        })
+        .transpose()?;
     // Keep the PyRef attached here. Only lend the native model to the
     // detached closure, which runs synchronously on the calling thread.
     let trained = SendWrapper::new(&training.inner);
@@ -258,6 +267,7 @@ fn build_ivf_pq_artifact<'py>(
                     batch_size,
                     filter_nan,
                     storage_options.as_ref(),
+                    bucket_buffer_rows,
                 )
                 .await
             })
