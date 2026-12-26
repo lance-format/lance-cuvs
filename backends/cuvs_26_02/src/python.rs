@@ -8,9 +8,9 @@ use arrow_array::Array;
 use arrow_pyarrow::ToPyArrow;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::{DEFAULT_INDEX_CACHE_SIZE, DEFAULT_METADATA_CACHE_SIZE};
-use lance::io::ObjectStoreRegistry;
+use lance::io::StorageRegistry;
 use lance::session::Session;
-use lance_io::object_store::providers::local::FileStoreProvider;
+use lance_io::storage::providers::local::FileStoreProvider;
 use lance_linalg::distance::DistanceType;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -115,8 +115,8 @@ fn parse_distance_type(metric: &str) -> PyResult<DistanceType> {
 /// reads happen only when the caller passes a `file+direct://` dataset URI.
 /// Only this backend's dataset handle is affected; the artifact it writes, and
 /// Lance's merge that reads it, keep their buffered stores.
-fn direct_io_registry() -> ObjectStoreRegistry {
-    let registry = ObjectStoreRegistry::default();
+fn direct_io_registry() -> StorageRegistry {
+    let registry = StorageRegistry::default();
     registry.insert("file+direct", Arc::new(FileStoreProvider));
     registry
 }
@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn direct_io_registry_provides_file_direct() {
         assert!(
-            ObjectStoreRegistry::default()
+            StorageRegistry::default()
                 .get_provider("file+direct")
                 .is_none()
         );
