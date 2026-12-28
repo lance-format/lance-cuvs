@@ -8,15 +8,16 @@ use arrow_array::Array;
 use arrow_pyarrow::ToPyArrow;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::{DEFAULT_INDEX_CACHE_SIZE, DEFAULT_METADATA_CACHE_SIZE};
-use lance::io::ObjectStoreRegistry;
+use lance::io::StorageRegistry;
 use lance::session::Session;
-use lance_io::object_store::providers::local::FileStoreProvider;
+use lance_io::storage::providers::local::FileStoreProvider;
 use lance_linalg::distance::DistanceType;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use send_wrapper::SendWrapper;
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
@@ -115,8 +116,8 @@ fn parse_distance_type(metric: &str) -> PyResult<DistanceType> {
 /// reads happen only when the caller passes a `file+direct://` dataset URI.
 /// Only this backend's dataset handle is affected; the artifact it writes, and
 /// Lance's merge that reads it, keep their buffered stores.
-fn direct_io_registry() -> ObjectStoreRegistry {
-    let registry = ObjectStoreRegistry::default();
+fn direct_io_registry() -> StorageRegistry {
+    let registry = StorageRegistry::default();
     registry.insert("file+direct", Arc::new(FileStoreProvider));
     registry
 }
@@ -226,6 +227,7 @@ fn train_ivf_pq_py(
         batch_size = 1024 * 128,
         filter_nan = true,
         storage_options = None,
+        bucket_buffer_rows = None,
     )
 )]
 /// Encode a dataset into a partition-local IVF_PQ artifact.
@@ -240,7 +242,14 @@ fn build_ivf_pq_artifact<'py>(
     batch_size: usize,
     filter_nan: bool,
     storage_options: Option<HashMap<String, String>>,
+    bucket_buffer_rows: Option<usize>,
 ) -> PyResult<Py<PyPartitionArtifactBuildOutput>> {
+    let bucket_buffer_rows = bucket_buffer_rows
+        .map(|rows| {
+            NonZeroUsize::new(rows)
+                .ok_or_else(|| PyValueError::new_err("bucket_buffer_rows must be positive"))
+        })
+        .transpose()?;
     // Keep the PyRef attached here. Only lend the native model to the
     // detached closure, which runs synchronously on the calling thread.
     let trained = SendWrapper::new(&training.inner);
@@ -258,6 +267,7 @@ fn build_ivf_pq_artifact<'py>(
                     batch_size,
                     filter_nan,
                     storage_options.as_ref(),
+                    bucket_buffer_rows,
                 )
                 .await
             })
@@ -291,7 +301,7 @@ mod tests {
     #[test]
     fn direct_io_registry_provides_file_direct() {
         assert!(
-            ObjectStoreRegistry::default()
+            StorageRegistry::default()
                 .get_provider("file+direct")
                 .is_none()
         );

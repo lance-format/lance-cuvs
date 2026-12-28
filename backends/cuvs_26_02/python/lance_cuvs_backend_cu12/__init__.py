@@ -99,6 +99,7 @@ def build_ivf_pq_artifact(
     batch_size: int = 1024 * 128,
     filter_nan: bool = True,
     storage_options: dict[str, str] | None = None,
+    bucket_buffer_rows: int | None = None,
 ) -> IvfPqArtifactOutput:
     """Encode a dataset into a partition-local IVF_PQ artifact.
 
@@ -124,6 +125,13 @@ def build_ivf_pq_artifact(
         Whether to drop null or non-finite vectors during artifact build.
     storage_options:
         Options for the dataset and artifact storage.
+    bucket_buffer_rows:
+        Rows staged per bucket before the artifact writer flushes. ``None``
+        keeps the writer's default. A larger value writes larger contiguous
+        ranges per partition, so the merge reads fewer, larger ranges, at the
+        cost of staging memory (about ``bucket_buffer_rows * min(num_partitions,
+        256) * (12 + pq_code_width)`` bytes, plus a few GiB of overhead) and a
+        longer final flush. It must be positive.
 
     Returns
     -------
@@ -143,6 +151,7 @@ def build_ivf_pq_artifact(
         batch_size=batch_size,
         filter_nan=filter_nan,
         storage_options=storage_options,
+        bucket_buffer_rows=bucket_buffer_rows,
     )
 
 
