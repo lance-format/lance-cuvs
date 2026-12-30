@@ -123,6 +123,47 @@ def test_experimental_override_is_manual() -> None:
     assert spec.preload_rapids_packages is False
 
 
+def test_experimental_override_selects_experimental_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LANCE_CUVS_BACKEND", "experimental")
+    monkeypatch.setattr(
+        _loader,
+        "detect_cuvs_runtime",
+        lambda: _loader.RuntimeSpec(distribution="libcuvs-cu12", version="26.2.0"),
+    )
+
+    spec = _loader.resolve_backend()
+
+    assert spec.key == "experimental"
+    assert spec.module == "lance_cuvs_backend_experimental"
+
+
+def test_load_backend_imports_experimental_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = types.SimpleNamespace()
+    seen: dict[str, object] = {}
+
+    def fake_import(name: str) -> types.SimpleNamespace:
+        seen["module"] = name
+        return backend
+
+    def fake_preload(include_rapids_packages: bool = True) -> None:
+        seen["preload_rapids"] = include_rapids_packages
+
+    monkeypatch.setenv("LANCE_CUVS_BACKEND", "experimental")
+    monkeypatch.setattr(_loader, "_BACKEND", None)
+    monkeypatch.setattr(_loader, "_preload_shared_libraries", fake_preload)
+    monkeypatch.setattr(_loader.importlib, "import_module", fake_import)
+
+    loaded = _loader.load_backend()
+
+    assert loaded is backend
+    assert seen["module"] == "lance_cuvs_backend_experimental"
+    assert seen["preload_rapids"] is False
+
+
 def test_installed_runtime_does_not_select_experimental(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
