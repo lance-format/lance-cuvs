@@ -248,6 +248,10 @@ the same major.minor as the checkout; the `26.2.0` wheel does not match the
 default checkout. This command does not use the `26.02` RAPIDS build
 environment.
 
+This backend is the caller of the cuVS C API. When the selected checkout
+changes a function it calls, update `backends/cuvs_experimental` to match that
+checkout. A compile error means the caller still has the previous signature.
+
 ```bash
 just sync-dev
 export CMAKE_PREFIX_PATH=/path/to/cuvs/install

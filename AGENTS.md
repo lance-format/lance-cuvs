@@ -58,6 +58,8 @@ Keep that boundary intact. Do not reintroduce `pylance` convenience wrappers or 
 - `cuvs_experimental` is the exception: its `cuvs-sys` dependency is the
   checkout at `third_party/cuvs`. Change the commit with `just cuvs-checkout`.
   Do not point that path at a machine-specific directory.
+- When that checkout changes a cuVS C API used by `backends/cuvs_experimental`,
+  update the caller in this repo. The cuVS commit keeps its own signature.
 - This project currently depends on unreleased Lance build APIs.
 - Use Lance git dependencies in source control.
 - For local or EC2 validation against an unmerged Lance checkout, patch dependencies to path-based Lance crates outside the committed tree.
