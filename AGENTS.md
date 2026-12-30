@@ -30,6 +30,11 @@ Keep that boundary intact. Do not reintroduce `pylance` convenience wrappers or 
   - No build logic beyond argument conversion and runtime bridging.
 - `backends/cuvs_26_02/python/lance_cuvs_backend_cu12`
   - CUDA 12 Python package surface for the cuVS `26.02` backend.
+- `backends/cuvs_experimental`
+  - Opt-in backend built against a cuVS checkout (`third_party/cuvs`), not a
+    crates.io release. The loader selects it only for
+    `LANCE_CUVS_BACKEND=experimental`. It is not part of the release wheels
+    or the default Rust CI.
 
 ## API Rules
 
@@ -50,6 +55,9 @@ Keep that boundary intact. Do not reintroduce `pylance` convenience wrappers or 
 - The root package must stay pure Python.
 - Version-pinned cuVS bindings belong only in versioned backend packages.
 - The current backend baseline is `cuvs == 26.2.0`.
+- `cuvs_experimental` is the exception: its `cuvs-sys` dependency is the
+  checkout at `third_party/cuvs`. Change the commit with `just cuvs-checkout`.
+  Do not point that path at a machine-specific directory.
 - This project currently depends on unreleased Lance build APIs.
 - Use Lance git dependencies in source control.
 - For local or EC2 validation against an unmerged Lance checkout, patch dependencies to path-based Lance crates outside the committed tree.
@@ -123,7 +131,9 @@ just container-gpu-smoke
 
 - Python `3.12` is the current expected baseline.
 - The root package detects cuVS runtime versions from installed Python package metadata.
-- The current supported backend key is `cu12`.
+- The current supported autodetected backend key is `cu12`.
+- `experimental` is manual only (`LANCE_CUVS_BACKEND=experimental`) and must
+  not preload the installed libcuvs wheel.
 - The build requires CUDA toolkit, cuVS wheel-provided CMake packages, and dynamic libraries to be discoverable.
 - When debugging builds, separate:
   - loader / backend selection problems

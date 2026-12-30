@@ -21,6 +21,12 @@ class BackendSpec:
     runtime_distribution: str
     runtime_major: int
     runtime_minor: int
+    # Automatic selection matches runtime_distribution. Off for a backend that
+    # is built against a chosen cuVS checkout rather than a released wheel.
+    autodetect: bool = True
+    # Whether to preload librmm/libraft/libcuvs/libcuvs_c from the installed
+    # RAPIDS wheels. Off when this backend must resolve its own libcuvs.
+    preload_rapids_packages: bool = True
 
 
 @dataclass(frozen=True)
@@ -37,6 +43,18 @@ SUPPORTED_BACKENDS: dict[str, BackendSpec] = {
         runtime_distribution="libcuvs-cu12",
         runtime_major=26,
         runtime_minor=2,
+    ),
+    # Built against third_party/cuvs (see `just cuvs-checkout`). Never chosen
+    # from the installed wheel; select it with LANCE_CUVS_BACKEND=experimental.
+    "experimental": BackendSpec(
+        key="experimental",
+        module="lance_cuvs_backend_experimental",
+        distribution="pylance-cuvs-experimental",
+        runtime_distribution="",
+        runtime_major=0,
+        runtime_minor=0,
+        autodetect=False,
+        preload_rapids_packages=False,
     ),
 }
 
@@ -149,7 +167,7 @@ def _library_candidates(root: Path, selectors: tuple[str, ...]) -> list[Path]:
     return candidates
 
 
-def _preload_shared_libraries() -> None:
+def _preload_shared_libraries(include_rapids_packages: bool = True) -> None:
     global _PRELOAD_DONE
     if _PRELOAD_DONE:
         return
@@ -159,22 +177,25 @@ def _preload_shared_libraries() -> None:
             _cuda_library_roots(),
             ("libcudart.so.12", "libcudart.so.12*", "libcudart.so", "libcudart.so*"),
         ),
-        (
-            _runtime_library_roots(),
-            (
-                "librapids_logger.so",
-                "librapids_logger.so*",
-                "librapids_logger-*.so*",
-            ),
-        ),
-        (_runtime_library_roots(), ("librmm.so", "librmm.so*", "librmm-*.so*")),
-        (_runtime_library_roots(), ("libraft.so", "libraft.so*", "libraft-*.so*")),
-        (_runtime_library_roots(), ("libcuvs.so", "libcuvs.so*", "libcuvs-*.so*")),
-        (
-            _runtime_library_roots(),
-            ("libcuvs_c.so", "libcuvs_c.so*", "libcuvs_c-*.so*"),
-        ),
     ]
+    if include_rapids_packages:
+        candidate_groups += [
+            (
+                _runtime_library_roots(),
+                (
+                    "librapids_logger.so",
+                    "librapids_logger.so*",
+                    "librapids_logger-*.so*",
+                ),
+            ),
+            (_runtime_library_roots(), ("librmm.so", "librmm.so*", "librmm-*.so*")),
+            (_runtime_library_roots(), ("libraft.so", "libraft.so*", "libraft-*.so*")),
+            (_runtime_library_roots(), ("libcuvs.so", "libcuvs.so*", "libcuvs-*.so*")),
+            (
+                _runtime_library_roots(),
+                ("libcuvs_c.so", "libcuvs_c.so*", "libcuvs_c-*.so*"),
+            ),
+        ]
 
     loaded: list[str] = []
     failures: list[str] = []
@@ -203,10 +224,15 @@ def _preload_shared_libraries() -> None:
 
 
 def _supported_backend_summary() -> str:
-    return ", ".join(
-        f"{spec.key} ({spec.runtime_distribution} {spec.runtime_major}.{spec.runtime_minor:02d})"
-        for spec in sorted(SUPPORTED_BACKENDS.values(), key=lambda item: item.key)
-    )
+    parts: list[str] = []
+    for spec in sorted(SUPPORTED_BACKENDS.values(), key=lambda item: item.key):
+        if spec.autodetect:
+            parts.append(
+                f"{spec.key} ({spec.runtime_distribution} {spec.runtime_major}.{spec.runtime_minor:02d})"
+            )
+        else:
+            parts.append(f"{spec.key} (manual)")
+    return ", ".join(parts)
 
 
 def _normalize_backend_key(value: str) -> str:
@@ -249,7 +275,7 @@ def detect_cuvs_runtime() -> RuntimeSpec | None:
 
 def backend_key_for_runtime(runtime: RuntimeSpec) -> str:
     for key, spec in SUPPORTED_BACKENDS.items():
-        if runtime.distribution == spec.runtime_distribution:
+        if spec.autodetect and runtime.distribution == spec.runtime_distribution:
             return key
 
     if runtime.distribution in {"libcuvs", "cuvs"}:
@@ -289,7 +315,7 @@ def load_backend() -> ModuleType:
         return _BACKEND
 
     spec = resolve_backend()
-    _preload_shared_libraries()
+    _preload_shared_libraries(include_rapids_packages=spec.preload_rapids_packages)
 
     try:
         _BACKEND = importlib.import_module(spec.module)

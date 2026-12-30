@@ -33,6 +33,31 @@ backend-wheel: sync-dev
 backend-develop: sync-dev
   {{rapids_env}} && cd backends/cuvs_26_02 && {{uv_project}} maturin develop --release --locked
 
+# Default cuVS commit for the experimental backend. Override with
+# `just cuvs-checkout <rev>`.
+cuvs_pin := "ae75e4e9a00d652f131bcbdd8b72202956b56532"
+
+# Clone or update third_party/cuvs to a commit. The experimental backend's
+# cuvs-sys path dependency points at this checkout.
+cuvs-checkout rev=cuvs_pin:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  dest="{{root}}/third_party/cuvs"
+  mkdir -p "{{root}}/third_party"
+  if [[ ! -d "$dest/.git" ]]; then
+    git init "$dest"
+    git -C "$dest" remote add origin https://github.com/rapidsai/cuvs.git
+  fi
+  git -C "$dest" fetch --depth 1 origin {{rev}}
+  git -C "$dest" checkout --detach FETCH_HEAD
+
+# Build the experimental backend against third_party/cuvs. Point
+# CMAKE_PREFIX_PATH at a libcuvs install of that same commit, or set
+# LIBCUVS_USE_PYTHON=1 for a wheel of the same major.minor. This does not
+# source the 26.02 rapids env.
+experimental-develop: cuvs-checkout
+  cd backends/cuvs_experimental && {{uv_project}} maturin develop --release --locked
+
 build-wheels: sync-dev
   rm -rf dist
   mkdir -p dist

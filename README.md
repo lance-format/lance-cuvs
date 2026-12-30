@@ -54,6 +54,13 @@ export LANCE_CUVS_BACKEND=cu12
 
 Legacy overrides such as `cuvs-26-02` are still accepted for compatibility.
 
+`LANCE_CUVS_BACKEND=experimental` selects a separate backend that is never
+chosen automatically. It is compiled against a cuVS checkout rather than the
+released `26.2.0` crates, so a pull request, nightly, or local cuVS commit can
+be tried without waiting for a release. The checkout's git revision is logged
+at startup (`LANCE_LOG=info`) because `cuvsVersionGet` only reports `x.y.z`.
+A major.minor mismatch with that checkout is a warning.
+
 ## Quick Start
 
 ```python
@@ -225,6 +232,30 @@ Build the `cu12` backend in-place with:
 just backend-develop
 ```
 
+Build the experimental backend against a cuVS checkout. The default commit is
+cuVS `main` at `ae75e4e9a00d652f131bcbdd8b72202956b56532` (`27.2.0`). Pass
+another revision to try a different commit, including an open pull request:
+
+```bash
+just cuvs-checkout
+just cuvs-checkout <sha>
+```
+
+Install or build libcuvs from that same commit, then compile the backend.
+`CMAKE_PREFIX_PATH` selects a local install. `LIBCUVS_USE_PYTHON=1` selects
+the `libcuvs` wheel in the active environment. The wheel or install must be
+the same major.minor as the checkout; the `26.2.0` wheel does not match the
+default checkout. This command does not use the `26.02` RAPIDS build
+environment.
+
+```bash
+just sync-dev
+export CMAKE_PREFIX_PATH=/path/to/cuvs/install
+just experimental-develop
+export LANCE_CUVS_BACKEND=experimental
+export LANCE_LOG=info
+```
+
 Run the Rust formatting check with:
 
 ```bash
@@ -275,6 +306,9 @@ as `cuvs_bucket_buffer_rows` once Lance supports that keyword.
   - root loader package
 - `backends/cuvs_26_02`
   - cuVS `26.02` source tree for the CUDA 12 backend package
+- `backends/cuvs_experimental`
+  - same IVF_PQ entry points, built against `third_party/cuvs` and selected
+    only with `LANCE_CUVS_BACKEND=experimental`
 - `backends/cuvs_26_02/src/backend.rs`
   - Lance-facing orchestration
 - `backends/cuvs_26_02/src/cuda.rs`

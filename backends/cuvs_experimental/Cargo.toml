@@ -1,0 +1,45 @@
+[package]
+name = "pylance-cuvs-experimental"
+version = "0.0.0-dev"
+edition = "2024"
+authors = ["Lance Devs <dev@lance.org>"]
+license = "Apache-2.0"
+rust-version = "1.98"
+publish = false
+
+[lib]
+name = "lance_cuvs_backend_experimental"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+python = ["dep:arrow-pyarrow", "dep:env_logger", "dep:pyo3", "dep:send_wrapper"]
+
+[dependencies]
+arrow = "59.2.0"
+arrow-array = "59.2.0"
+arrow-schema = "59.2.0"
+arrow-pyarrow = { version = "59.2.0", optional = true }
+# Bindings come from a cuVS checkout, not crates.io. `just cuvs-checkout`
+# clones the default commit into `third_party/cuvs`; pass another rev to try
+# a different commit. The C library is a separate build of that same commit,
+# found via CMAKE_PREFIX_PATH, CONDA_PREFIX, or LIBCUVS_USE_PYTHON=1.
+cuvs-sys = { path = "../../third_party/cuvs/rust/cuvs-sys" }
+env_logger = { version = "0.11", optional = true }
+futures = "0.3"
+# This crate depends on unreleased Lance vector-build APIs. Keep the Rust-side
+# Lance dependencies pinned until those APIs stabilize.
+lance = { git = "https://github.com/lance-format/lance.git", rev = "bf00e28459d2f36efbb8c7f997a71cd8f5534659" }
+lance-arrow = { git = "https://github.com/lance-format/lance.git", rev = "bf00e28459d2f36efbb8c7f997a71cd8f5534659" }
+lance-core = { git = "https://github.com/lance-format/lance.git", rev = "bf00e28459d2f36efbb8c7f997a71cd8f5534659" }
+lance-index = { git = "https://github.com/lance-format/lance.git", rev = "bf00e28459d2f36efbb8c7f997a71cd8f5534659" }
+lance-io = { git = "https://github.com/lance-format/lance.git", rev = "bf00e28459d2f36efbb8c7f997a71cd8f5534659" }
+lance-linalg = { git = "https://github.com/lance-format/lance.git", rev = "bf00e28459d2f36efbb8c7f997a71cd8f5534659" }
+log = "0.4"
+pyo3 = { version = "0.29", optional = true, features = [
+    "extension-module",
+    "abi3-py312",
+] }
+send_wrapper = { version = "0.6", optional = true }
+tokio = { version = "1.48", features = ["rt-multi-thread", "sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
