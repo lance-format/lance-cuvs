@@ -4,3 +4,4 @@ dist/
 __pycache__/
 python/**/__pycache__/
 *.pyc
+third_party/

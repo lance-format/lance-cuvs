@@ -60,7 +60,11 @@ def test_load_backend_imports_selected_module(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setenv("LANCE_CUVS_BACKEND", "cu12")
     monkeypatch.setattr(_loader, "_BACKEND", None)
-    monkeypatch.setattr(_loader, "_preload_shared_libraries", lambda: None)
+    monkeypatch.setattr(
+        _loader,
+        "_preload_shared_libraries",
+        lambda include_rapids_packages=True: None,
+    )
     monkeypatch.setattr(_loader.importlib, "import_module", lambda name: backend)
 
     loaded = _loader.load_backend()
@@ -108,3 +112,50 @@ def test_preload_shared_libraries_prefers_first_matching_root(
         str(first / "libcuvs.so"),
         str(first / "libcuvs_c.so"),
     ]
+
+
+def test_experimental_override_selects_experimental_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LANCE_CUVS_BACKEND", "experimental")
+    monkeypatch.setattr(
+        _loader,
+        "detect_cuvs_runtime",
+        lambda: _loader.RuntimeSpec(distribution="libcuvs-cu12", version="26.2.0"),
+    )
+
+    spec = _loader.resolve_backend()
+
+    assert spec.key == "experimental"
+    assert spec.module == "lance_cuvs_backend_experimental"
+
+
+def test_preload_skips_rapids_wheels_for_experimental(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root = tmp_path / "libs"
+    root.mkdir()
+    for name in (
+        "libcudart.so.12",
+        "librapids_logger.so",
+        "librmm.so",
+        "libraft.so",
+        "libcuvs.so",
+        "libcuvs_c.so",
+    ):
+        (root / name).write_bytes(b"")
+
+    calls: list[str] = []
+
+    def fake_cdll(path: str, *, mode: int) -> object:
+        calls.append(path)
+        return object()
+
+    monkeypatch.setattr(_loader, "_PRELOAD_DONE", False)
+    monkeypatch.setattr(_loader, "_cuda_library_roots", lambda: [root])
+    monkeypatch.setattr(_loader, "_runtime_library_roots", lambda: [root])
+    monkeypatch.setattr(_loader.ctypes, "CDLL", fake_cdll)
+
+    _loader._preload_shared_libraries(include_rapids_packages=False)
+
+    assert calls == [str(root / "libcudart.so.12")]
